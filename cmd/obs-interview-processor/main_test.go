@@ -296,13 +296,22 @@ func TestApplicationPath(t *testing.T) {
 	}
 }
 
-func TestLaunchAgentUsesInteractiveProcessType(t *testing.T) {
-	plist := launchAgentPlist("/tmp/processor", "/tmp/config.json", config.Default("/Users/igor"))
-	if !strings.Contains(plist, "<key>ProcessType</key>\n  <string>Interactive</string>") {
-		t.Fatalf("LaunchAgent does not preserve foreground processing QoS: %s", plist)
+func TestLaunchAgentWatchesQueueWithFallback(t *testing.T) {
+	cfg := config.Default("/Users/igor")
+	plist := launchAgentPlist("/tmp/processor", "/tmp/config.json", cfg)
+	for _, expected := range []string{
+		"<string>run-queue</string>",
+		"<key>WatchPaths</key>\n  <array><string>" + xmlEscape(cfg.QueueDir()) + "</string></array>",
+		"<key>RunAtLoad</key>\n  <true/>",
+		"<key>StartInterval</key>\n  <integer>60</integer>",
+		"<key>ProcessType</key>\n  <string>Interactive</string>",
+	} {
+		if !strings.Contains(plist, expected) {
+			t.Fatalf("Worker LaunchAgent missing %q: %s", expected, plist)
+		}
 	}
-	if strings.Contains(plist, "<string>Background</string>") {
-		t.Fatalf("LaunchAgent still requests background throttling: %s", plist)
+	if strings.Contains(plist, "<key>QueueDirectories</key>") {
+		t.Fatalf("Worker LaunchAgent keeps the process alive for a directory: %s", plist)
 	}
 }
 

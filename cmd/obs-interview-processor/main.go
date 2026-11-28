@@ -648,8 +648,12 @@ func launchAgentPlist(binary, cfgPath string, cfg config.Config) string {
     <string>--config</string>
     <string>%s</string>
   </array>
-  <key>QueueDirectories</key>
+  <key>WatchPaths</key>
   <array><string>%s</string></array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>StartInterval</key>
+  <integer>60</integer>
   <key>ProcessType</key>
   <string>Interactive</string>
   <key>LowPriorityIO</key>

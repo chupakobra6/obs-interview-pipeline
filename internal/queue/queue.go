@@ -72,8 +72,8 @@ func publishQueuedJob(cfg config.Config, job Job) error {
 	if err := os.MkdirAll(cfg.QueueDir(), 0o700); err != nil {
 		return fmt.Errorf("create queue directory: %w", err)
 	}
-	// launchd watches queue/ for any entries. Stage outside it so an interrupted
-	// enqueue cannot wake the worker for a partial file.
+	// Stage outside the watched queue so an interrupted enqueue cannot wake
+	// the worker for a partial file.
 	tempPath, err := stageJSON(cfg.StateDir, job)
 	if err != nil {
 		return fmt.Errorf("stage queued job: %w", err)

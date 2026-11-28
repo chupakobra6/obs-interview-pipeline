@@ -27,7 +27,7 @@ setup:
 
 build:
 	@mkdir -p "$(dir $(BIN))"
-	go build -trimpath -o $(BIN) ./cmd/obs-interview-processor
+	go build -trimpath -buildvcs=false -o $(BIN) ./cmd/obs-interview-processor
 
 fmt:
 	gofmt -w $(GO_FILES)
