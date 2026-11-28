@@ -1,14 +1,97 @@
 package asr
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"os"
+	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/chupakobra6/obs-interview-pipeline/internal/config"
 )
+
+func TestTranscribeCancellationStopsHarvestBuildDescendants(t *testing.T) {
+	makePath, err := exec.LookPath("make")
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("OBS_ASR_HELPER", executable)
+	t.Setenv("OBS_ASR_HELPER_ROOT", root)
+	makefile := "build:\n\t@\"$${OBS_ASR_HELPER}\" -test.run '^TestHarvestBuildHelperProcess$$'\n"
+	if err := os.WriteFile(filepath.Join(root, "Makefile"), []byte(makefile), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runner := Runner{Config: config.Config{MakeCommand: makePath, TelegramHarvestRoot: root}}
+	ctx, cancel := context.WithCancel(context.Background())
+	result := make(chan error, 1)
+	go func() {
+		_, err := runner.Transcribe(ctx, filepath.Join(root, "synthetic.mp4"), filepath.Join(root, "work"))
+		result <- err
+	}()
+	defer func() {
+		cancel()
+		if result != nil {
+			<-result
+		}
+	}()
+	marker := filepath.Join(root, "started")
+	for deadline := time.Now().Add(3 * time.Second); ; {
+		if _, err := os.Stat(marker); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("compiler fixture did not start")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	started := time.Now()
+	cancel()
+	err = <-result
+	result = nil
+	t.Logf("cancel returned after %s (%v)", time.Since(started), err)
+	if time.Since(started) > 700*time.Millisecond || !errors.Is(err, context.Canceled) {
+		t.Fatalf("build exceeded cancellation budget or lost cancel cause: %v", err)
+	}
+	lock, err := os.Open(filepath.Join(root, "compiler.lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatalf("compiler descendant still holds its lock: %v", err)
+	}
+}
+
+func TestHarvestBuildHelperProcess(t *testing.T) {
+	root := os.Getenv("OBS_ASR_HELPER_ROOT")
+	if root == "" {
+		t.Skip("compiler fixture child only")
+	}
+	signal.Ignore(syscall.SIGTERM)
+	lock, err := os.OpenFile(filepath.Join(root, "compiler.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "started"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(2 * time.Second)
+}
 
 func TestDecodeHarvestResponseValidatesContractAndTranscript(t *testing.T) {
 	dir := t.TempDir()

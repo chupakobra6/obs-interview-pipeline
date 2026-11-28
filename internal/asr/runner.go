@@ -114,8 +114,21 @@ func transcribeArgs(inputPath, transcriptPath string) []string {
 func (r Runner) buildHarvest(ctx context.Context) error {
 	command := exec.CommandContext(ctx, r.Config.MakeCommand, "-s", "-C", r.Config.TelegramHarvestRoot, "build")
 	command.Env = r.toolEnvironment()
+	// make and its compilers share an owned group. A compiler holding the
+	// output pipe must stop when the build context is cancelled.
+	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	command.Cancel = func() error {
+		if err := syscall.Kill(-command.Process.Pid, syscall.SIGKILL); err != syscall.ESRCH {
+			return err
+		}
+		return os.ErrProcessDone
+	}
+	command.WaitDelay = 2 * time.Second
 	output, err := command.CombinedOutput()
 	if err != nil {
+		if cause := ctx.Err(); cause != nil {
+			err = cause
+		}
 		return fmt.Errorf("build telegram-harvest ASR entrypoint: %w: %s", err, compact(output))
 	}
 	return nil
