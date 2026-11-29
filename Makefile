@@ -33,7 +33,7 @@ fmt:
 	gofmt -w $(GO_FILES)
 
 fmt-check:
-	@unformatted="$$(gofmt -l $(GO_FILES))"; test -z "$$unformatted" || { printf "Unformatted Go files:\n%s\n" "$$unformatted"; exit 1; }
+	@unformatted="$$(gofmt -l $(GO_FILES))" || exit $$?; test -z "$$unformatted" || { printf "Unformatted Go files:\n%s\n" "$$unformatted"; exit 1; }
 
 swift-check:
 	@for source in $(SWIFT_SOURCES); do \
