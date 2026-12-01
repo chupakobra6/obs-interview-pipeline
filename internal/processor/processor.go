@@ -19,6 +19,7 @@ import (
 	"github.com/chupakobra6/obs-interview-pipeline/internal/config"
 	"github.com/chupakobra6/obs-interview-pipeline/internal/media"
 	"github.com/chupakobra6/obs-interview-pipeline/internal/policy"
+	"github.com/chupakobra6/obs-interview-pipeline/internal/process"
 )
 
 const (
@@ -65,7 +66,7 @@ func (c FFmpegCompressor) Compress(ctx context.Context, inputPath, outputPath st
 		return Compression{}, err
 	}
 	defer os.Remove(outputPath + ".progress")
-	output, err := exec.CommandContext(ctx, c.Config.FFmpegCommand, args...).CombinedOutput()
+	output, err := process.CombinedOutput(exec.CommandContext(ctx, c.Config.FFmpegCommand, args...))
 	if err != nil {
 		return Compression{}, fmt.Errorf("compress video: %w: %s", err, compact(output))
 	}

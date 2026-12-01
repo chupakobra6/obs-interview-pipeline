@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/chupakobra6/obs-interview-pipeline/internal/config"
+	"github.com/chupakobra6/obs-interview-pipeline/internal/process"
 )
 
 const (
@@ -117,17 +118,7 @@ func transcribeArgs(inputPath, transcriptPath string) []string {
 func BuildHarvest(ctx context.Context, cfg config.Config, environment []string) ([]byte, error) {
 	command := exec.CommandContext(ctx, cfg.MakeCommand, "-s", "-C", cfg.TelegramHarvestRoot, "build")
 	command.Env = environment
-	// make and its compilers share an owned group. A compiler holding the
-	// output pipe must stop when the build context is cancelled.
-	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	command.Cancel = func() error {
-		if err := syscall.Kill(-command.Process.Pid, syscall.SIGKILL); err != syscall.ESRCH {
-			return err
-		}
-		return os.ErrProcessDone
-	}
-	command.WaitDelay = 2 * time.Second
-	output, err := command.CombinedOutput()
+	output, err := process.CombinedOutput(command)
 	if err != nil {
 		if cause := ctx.Err(); cause != nil {
 			err = cause

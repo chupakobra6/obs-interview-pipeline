@@ -5,12 +5,17 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"math"
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
+	"time"
+
+	"github.com/chupakobra6/obs-interview-pipeline/internal/process"
 )
 
 const (
@@ -439,44 +444,105 @@ func (b *audioStderr) Write(p []byte) (int, error) {
 }
 
 type audioDecoder struct {
-	cmd     *exec.Cmd
-	pipe    io.ReadCloser
-	stderr  *audioStderr
-	bytes   []byte
-	samples []float64
-	done    bool
-	waited  bool
+	cmd      *exec.Cmd
+	group    *process.Group
+	pipe     *os.File
+	stopRead func() bool
+	waitDone chan struct{}
+	waitErr  error
+	readMu   sync.Mutex
+	reading  bool
+	stderr   *audioStderr
+	bytes    []byte
+	samples  []float64
+	done     bool
 }
 
 func startAudioDecoder(ctx context.Context, ffmpeg, path string, index int) (*audioDecoder, error) {
 	cmd := exec.CommandContext(ctx, ffmpeg, "-nostdin", "-v", "error", "-xerror", "-err_detect", "explode", "-threads", "1", "-i", path, "-map", fmt.Sprintf("0:%d", index), "-vn", "-sn", "-dn", "-af", "aresample=48000:async=1:first_pts=0", "-ac", "2", "-ar", "48000", "-threads", "1", "-f", "f32le", "pipe:1")
 	stderr := &audioStderr{}
 	cmd.Stderr = stderr
-	pipe, err := cmd.StdoutPipe()
+	// Own the read end so Wait can observe the process exit without closing
+	// unread PCM. Arm a deadline only while the consumer is reading.
+	pipe, writeEnd, err := os.Pipe()
 	if err != nil {
+		return nil, err
+	}
+	if err = pipe.SetReadDeadline(time.Time{}); err != nil {
+		pipe.Close()
+		writeEnd.Close()
+		return nil, fmt.Errorf("prepare audio pipe deadline: %w", err)
+	}
+	cmd.Stdout = writeEnd
+	defer writeEnd.Close()
+	group, err := process.Prepare(cmd)
+	if err != nil {
+		pipe.Close()
 		return nil, err
 	}
 	if err = cmd.Start(); err != nil {
 		pipe.Close()
+		group.Close()
 		return nil, fmt.Errorf("start audio decoder: %w", err)
 	}
-	return &audioDecoder{cmd: cmd, pipe: pipe, stderr: stderr, bytes: make([]byte, audioWindowFrames*8), samples: make([]float64, audioWindowFrames*2)}, nil
+	stopRead := context.AfterFunc(ctx, func() { _ = pipe.Close() })
+	decoder := &audioDecoder{
+		cmd: cmd, group: group, pipe: pipe, stopRead: stopRead, waitDone: make(chan struct{}), stderr: stderr,
+		bytes: make([]byte, audioWindowFrames*8), samples: make([]float64, audioWindowFrames*2),
+	}
+	go decoder.wait()
+	return decoder, nil
 }
+
+func (d *audioDecoder) wait() {
+	err := d.cmd.Wait()
+	d.readMu.Lock()
+	defer d.readMu.Unlock()
+	d.waitErr = err
+	close(d.waitDone)
+	if d.reading {
+		_ = d.pipe.SetReadDeadline(time.Now().Add(d.cmd.WaitDelay))
+	}
+}
+
+func (d *audioDecoder) readPCM() (int, error) {
+	d.readMu.Lock()
+	d.reading = true
+	select {
+	case <-d.waitDone:
+		_ = d.pipe.SetReadDeadline(time.Now().Add(d.cmd.WaitDelay))
+	default:
+	}
+	d.readMu.Unlock()
+	n, err := io.ReadFull(d.pipe, d.bytes)
+	d.readMu.Lock()
+	d.reading = false
+	d.readMu.Unlock()
+	return n, err
+}
+
 func (d *audioDecoder) readBlock() ([]float64, error) {
 	if d.done {
 		return nil, nil
 	}
-	n, err := io.ReadFull(d.pipe, d.bytes)
+	n, err := d.readPCM()
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		<-d.waitDone
+		waitErr := d.waitErr
+		if waitErr == nil {
+			waitErr = exec.ErrWaitDelay
+		}
+		return nil, fmt.Errorf("decode output did not close: %w: %s", waitErr, strings.TrimSpace(string(d.stderr.data)))
+	}
 	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
 		return nil, err
 	}
 	if err != nil {
-		d.done = true
-		waitErr := d.cmd.Wait()
-		d.waited = true
-		if waitErr != nil {
-			return nil, fmt.Errorf("decode: %w: %s", waitErr, strings.TrimSpace(string(d.stderr.data)))
+		<-d.waitDone
+		if d.waitErr != nil {
+			return nil, fmt.Errorf("decode: %w: %s", d.waitErr, strings.TrimSpace(string(d.stderr.data)))
 		}
+		d.done = true
 	}
 	if n%8 != 0 {
 		return nil, fmt.Errorf("partial stereo PCM frame")
@@ -492,14 +558,11 @@ func (d *audioDecoder) readBlock() ([]float64, error) {
 	return out, nil
 }
 func (d *audioDecoder) close() {
+	d.stopRead()
 	d.pipe.Close()
-	if !d.waited {
-		if d.cmd.Process != nil {
-			_ = d.cmd.Process.Kill()
-		}
-		_ = d.cmd.Wait()
-		d.waited = true
-	}
+	_ = d.group.Kill()
+	<-d.waitDone
+	d.group.Close()
 }
 func audioSHA256(ctx context.Context, path string) (string, error) {
 	f, err := os.Open(path)

@@ -8,6 +8,8 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+
+	"github.com/chupakobra6/obs-interview-pipeline/internal/process"
 )
 
 type Stream struct {
@@ -40,7 +42,7 @@ func Inspect(ctx context.Context, ffprobeCommand, path string) (Probe, error) {
 		"-of", "json",
 		path,
 	}
-	output, err := exec.CommandContext(ctx, ffprobeCommand, args...).CombinedOutput()
+	output, err := process.CombinedOutput(exec.CommandContext(ctx, ffprobeCommand, args...))
 	if err != nil {
 		return Probe{}, fmt.Errorf("ffprobe %s: %w: %s", path, err, strings.TrimSpace(string(output)))
 	}
