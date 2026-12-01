@@ -77,8 +77,9 @@ func (r Runner) Transcribe(ctx context.Context, inputPath, workDir string) (Resu
 	if err := os.MkdirAll(workDir, 0o700); err != nil {
 		return Result{}, fmt.Errorf("create ASR work dir: %w", err)
 	}
-	if err := r.buildHarvest(ctx); err != nil {
-		return Result{}, err
+	buildOutput, err := BuildHarvest(ctx, r.Config, r.toolEnvironment())
+	if err != nil {
+		return Result{}, fmt.Errorf("build telegram-harvest ASR entrypoint: %w: %s", err, compact(buildOutput))
 	}
 	transcriptPath := filepath.Join(workDir, "telegram-harvest-transcript.txt")
 	command := exec.CommandContext(
@@ -111,9 +112,11 @@ func transcribeArgs(inputPath, transcriptPath string) []string {
 	}
 }
 
-func (r Runner) buildHarvest(ctx context.Context) error {
-	command := exec.CommandContext(ctx, r.Config.MakeCommand, "-s", "-C", r.Config.TelegramHarvestRoot, "build")
-	command.Env = r.toolEnvironment()
+// BuildHarvest builds the local ASR entry point in a cancellable process group.
+// A nil environment inherits the caller's environment.
+func BuildHarvest(ctx context.Context, cfg config.Config, environment []string) ([]byte, error) {
+	command := exec.CommandContext(ctx, cfg.MakeCommand, "-s", "-C", cfg.TelegramHarvestRoot, "build")
+	command.Env = environment
 	// make and its compilers share an owned group. A compiler holding the
 	// output pipe must stop when the build context is cancelled.
 	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -129,9 +132,8 @@ func (r Runner) buildHarvest(ctx context.Context) error {
 		if cause := ctx.Err(); cause != nil {
 			err = cause
 		}
-		return fmt.Errorf("build telegram-harvest ASR entrypoint: %w: %s", err, compact(output))
 	}
-	return nil
+	return output, err
 }
 
 func (r Runner) toolEnvironment() []string {

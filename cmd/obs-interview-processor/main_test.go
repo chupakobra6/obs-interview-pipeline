@@ -19,6 +19,50 @@ import (
 	jobqueue "github.com/chupakobra6/obs-interview-pipeline/internal/queue"
 )
 
+func TestDoctorCancellationStopsHarvestBuild(t *testing.T) {
+	root := t.TempDir()
+	cfg := config.Default(root)
+	cfg.TelegramHarvestRoot = root
+	makefile := "build:\n\t@/bin/sh compiler.sh\n"
+	compiler := "printf 'started\\n' > compiler.started\nexec /bin/sleep 2\n"
+	if err := os.WriteFile(filepath.Join(root, "Makefile"), []byte(makefile), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "compiler.sh"), []byte(compiler), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	var report bytes.Buffer
+	var doctorErr error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		doctorErr = doctor(ctx, cfg, &report)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	for deadline := time.Now().Add(4 * time.Second); ; {
+		if _, err := os.Stat(filepath.Join(root, "compiler.started")); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("doctor did not start its compiler fixture")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(800 * time.Millisecond):
+		t.Fatal("doctor waited for the canceled compiler")
+	}
+	if doctorErr == nil || !strings.Contains(report.String(), "context canceled") || strings.Contains(report.String(), "telegram-harvest-asr") {
+		t.Fatalf("doctor reported the wrong state after cancellation: %v, %s", doctorErr, report.String())
+	}
+}
+
 func TestQueueCommandsShareLockAndDoNotReplayFinishedJob(t *testing.T) {
 	home := t.TempDir()
 	cfg := config.Default(home)

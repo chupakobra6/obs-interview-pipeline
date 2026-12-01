@@ -350,8 +350,12 @@ func doctor(ctx context.Context, cfg config.Config, stdout io.Writer) error {
 	promptApp := applicationPath(cfg.PromptCommand)
 	promptSignOutput, promptSignErr := exec.CommandContext(ctx, "/usr/bin/codesign", "--verify", "--deep", "--strict", promptApp).CombinedOutput()
 	checks = append(checks, check{Name: "prompt-signature", OK: promptSignErr == nil, Detail: oneLineDetail(string(promptSignOutput))})
-	buildOutput, buildErr := exec.CommandContext(ctx, cfg.MakeCommand, "-s", "-C", cfg.TelegramHarvestRoot, "build").CombinedOutput()
-	checks = append(checks, check{Name: "telegram-harvest-build", OK: buildErr == nil, Detail: oneLineDetail(string(buildOutput))})
+	buildOutput, buildErr := asr.BuildHarvest(ctx, cfg, nil)
+	harvestBuildDetail := string(buildOutput)
+	if buildErr != nil && (ctx.Err() != nil || strings.TrimSpace(harvestBuildDetail) == "") {
+		harvestBuildDetail = buildErr.Error() + "\n" + harvestBuildDetail
+	}
+	checks = append(checks, check{Name: "telegram-harvest-build", OK: buildErr == nil, Detail: oneLineDetail(harvestBuildDetail)})
 	if buildErr == nil {
 		asrCheck := exec.CommandContext(ctx, cfg.TelegramHarvestCommand, "--profile", "main", "transcribe-file", "--check")
 		asrCheck.Dir = cfg.TelegramHarvestRoot
