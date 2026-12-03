@@ -41,7 +41,7 @@ swift-check:
 	done
 
 test:
-	go test ./...
+	go test $(GO_TEST_FLAGS) ./...
 
 test-audio:
 	go test ./internal/media ./internal/processor
@@ -56,7 +56,7 @@ check: fmt-check swift-check
 	go mod tidy -diff
 	go mod verify
 	go vet ./...
-	go test ./...
+	$(MAKE) test
 
 install: build
 	$(BIN) install
