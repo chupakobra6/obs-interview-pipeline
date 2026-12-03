@@ -57,7 +57,22 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 	switch args[0] {
 	case "install":
-		if err := install(home, stdout); err != nil {
+		fs := flag.NewFlagSet("install", flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		if err := fs.Parse(args[1:]); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return 0
+			}
+			return 2
+		}
+		if fs.NArg() != 0 {
+			fmt.Fprintln(stderr, "install takes no positional arguments")
+			return 2
+		}
+		launchctl := func(args ...string) ([]byte, error) {
+			return exec.Command("/bin/launchctl", args...).CombinedOutput()
+		}
+		if err := install(home, stdout, launchctl); err != nil {
 			fmt.Fprintf(stderr, "install: %v\n", err)
 			return 1
 		}
@@ -233,7 +248,7 @@ func loadJobArgs(home, name string, args []string) (config.Config, policy.Option
 	return cfg, options, flags.Args(), nil
 }
 
-func install(home string, stdout io.Writer) error {
+func install(home string, stdout io.Writer, launchctl func(...string) ([]byte, error)) error {
 	cfgPath := config.DefaultPath(home)
 	cfg := config.Default(home)
 	if existing, err := config.LoadForInstall(cfgPath, cfg); err == nil {
@@ -294,11 +309,14 @@ func install(home string, stdout io.Writer) error {
 		{label: config.LaunchAgentLabel, path: plistPath},
 		{label: config.SobesTechLaunchAgentLabel, path: importerPlistPath},
 	} {
-		_ = exec.Command("/bin/launchctl", "bootout", domain+"/"+agent.label).Run()
-		if output, err := exec.Command("/bin/launchctl", "bootstrap", domain, agent.path).CombinedOutput(); err != nil {
+		target := domain + "/" + agent.label
+		_, _ = launchctl("bootout", target)
+		if output, err := launchctl("bootstrap", domain, agent.path); err != nil {
 			return fmt.Errorf("load %s LaunchAgent: %w: %s", agent.label, err, strings.TrimSpace(string(output)))
 		}
-		_ = exec.Command("/bin/launchctl", "enable", domain+"/"+agent.label).Run()
+		if output, err := launchctl("enable", target); err != nil {
+			return fmt.Errorf("enable %s LaunchAgent: %w: %s", agent.label, err, oneLineDetail(string(output)))
+		}
 	}
 	oldBinary := filepath.Join(cfg.StateDir, "bin", "obs-interview-processor")
 	if err := os.Remove(oldBinary); err != nil && !os.IsNotExist(err) {

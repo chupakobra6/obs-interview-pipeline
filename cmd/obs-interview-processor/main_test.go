@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -18,6 +19,84 @@ import (
 	"github.com/chupakobra6/obs-interview-pipeline/internal/policy"
 	jobqueue "github.com/chupakobra6/obs-interview-pipeline/internal/queue"
 )
+
+func TestInstallHelpAndUnknownArgumentsDoNotInstall(t *testing.T) {
+	for _, tt := range []struct {
+		arg  string
+		code int
+		msg  string
+	}{
+		{"--help", 0, "Usage of install"},
+		{"--config", 2, "flag provided but not defined"},
+		{"unexpected", 2, "install takes no positional arguments"},
+	} {
+		t.Run(tt.arg, func(t *testing.T) {
+			var stderr bytes.Buffer
+			if code := run([]string{"install", tt.arg}, io.Discard, &stderr); code != tt.code || !strings.Contains(stderr.String(), tt.msg) {
+				t.Fatalf("exit %d, stderr %q; want %d with %q", code, stderr.String(), tt.code, tt.msg)
+			}
+		})
+	}
+}
+
+func TestIsolatedInstallReportsRegistrationFailureAndRecovers(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("OBS helpers require macOS")
+	}
+	home := t.TempDir()
+	cfg := config.Default(home)
+	failure := errors.New("launchctl fixture refused enable")
+	var output bytes.Buffer
+	refuseEnable := func(args ...string) ([]byte, error) {
+		if args[0] == "enable" {
+			return []byte("service disabled"), failure
+		}
+		return nil, nil
+	}
+	if err := install(home, &output, refuseEnable); !errors.Is(err, failure) || !strings.Contains(err.Error(), config.LaunchAgentLabel) {
+		t.Fatalf("enable failure not attributed to the worker: %v", err)
+	}
+	if output.Len() != 0 {
+		t.Fatalf("failed install reported success: %q", output.String())
+	}
+
+	var registrations []string
+	stageLaunch := func(args ...string) ([]byte, error) {
+		registrations = append(registrations, args[0])
+		if args[0] == "bootstrap" {
+			if out, err := exec.Command("/usr/bin/plutil", "-lint", args[2]).CombinedOutput(); err != nil {
+				return out, err
+			}
+		}
+		return nil, nil
+	}
+	if err := install(home, &output, stageLaunch); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"bootout", "bootstrap", "enable", "bootout", "bootstrap", "enable"}
+	if !reflect.DeepEqual(registrations, want) {
+		t.Fatalf("registration calls = %v; want %v", registrations, want)
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := checkInstalledBuilds(cfg, executable); err != nil {
+		t.Fatal(err)
+	}
+	for _, command := range []string{cfg.NotifierCommand, cfg.PromptCommand} {
+		if out, err := exec.Command("/usr/bin/codesign", "--verify", "--deep", "--strict", applicationPath(command)).CombinedOutput(); err != nil {
+			t.Fatalf("verify helper signature: %v: %s", err, out)
+		}
+	}
+	hook, err := os.ReadFile(filepath.Join(home, "Library", "Application Support", "obs-studio", "scripts", "obs_interview_hook.lua"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(hook), luaEscape(installedWorkerPath(cfg))) || !strings.Contains(string(hook), luaEscape(config.DefaultPath(home))) {
+		t.Fatalf("installed hook does not point to the prepared worker and config")
+	}
+}
 
 func TestDoctorCancellationStopsHarvestBuild(t *testing.T) {
 	root := t.TempDir()
