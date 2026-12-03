@@ -40,13 +40,17 @@
 
 ## Установка и проверка
 
-Требуются macOS, OBS Studio, Go 1.27.4 для сборки, соседний [Telegram Harvest](https://github.com/chupakobra6/telegram-harvest) в `/Users/igor/projects/telegram-harvest` с готовым ASR runtime и `ffmpeg`. `go.mod` закрепляет toolchain, а стандартный `GOTOOLCHAIN=auto` загружает его при необходимости.
+Требуются macOS, OBS Studio, Go 1.27.4 для сборки, Telegram Harvest с готовым ASR runtime и `ffmpeg`. `go.mod` закрепляет toolchain, а стандартный `GOTOOLCHAIN=auto` загружает его при необходимости. [Подготовка ASR в Telegram Harvest](https://github.com/chupakobra6/telegram-harvest#asr-pipeline).
+
+Для установки с настройками по умолчанию размести обе копии в `~/projects`. Из каталога OBS-проекта `make setup` собирает `../telegram-harvest`, а воркер использует `~/projects/telegram-harvest`.
 
 ```bash
 brew install ffmpeg
-```
-
-```bash
+mkdir -p ~/projects
+cd ~/projects
+git clone https://github.com/chupakobra6/telegram-harvest.git
+git clone https://github.com/chupakobra6/obs-interview-pipeline.git
+cd obs-interview-pipeline
 make setup
 make check
 make test-audio
