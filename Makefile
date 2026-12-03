@@ -44,7 +44,7 @@ test:
 	go test ./...
 
 test-audio:
-	go test ./internal/media ./internal/processor -run 'Audio|PublishedMedia|LegacyManifest|DisposableFFmpeg'
+	go test ./internal/media ./internal/processor
 
 test-audio-long:
 	OBS_AUDIO_LONG_TEST=1 go test -v ./internal/processor -run '^TestDisposableLongAudioIntegration$$' -timeout 10m
