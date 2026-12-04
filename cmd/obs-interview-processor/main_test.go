@@ -327,7 +327,7 @@ func TestCheckInstalledBuilds(t *testing.T) {
 	}
 }
 
-func TestOBSHookUsesInstalledWorkerWithObsoleteSavedPath(t *testing.T) {
+func TestOBSHookRequestsPromptForExistingRecording(t *testing.T) {
 	lua, err := exec.LookPath("lua")
 	if err != nil {
 		t.Skip("Lua interpreter is not installed")
@@ -341,22 +341,39 @@ func TestOBSHookUsesInstalledWorkerWithObsoleteSavedPath(t *testing.T) {
 	}
 	command := exec.Command(lua, "-", path, worker)
 	command.Stdin = strings.NewReader(`
-local callback, executed
+local callback, executed, message
+local recording = "/tmp/Собес 1.mp4"
+local existing = true
 obslua = {
     OBS_FRONTEND_EVENT_RECORDING_STOPPED = 1,
+    LOG_INFO = 200,
+    LOG_ERROR = 100,
     obs_data_get_string = function(settings, key) return settings[key] end,
     obs_frontend_add_event_callback = function(value) callback = value end,
-    obs_frontend_get_last_recording = function() return "/tmp/Собес 1.mp4" end,
-    script_log = function() end,
+    obs_frontend_get_last_recording = function() return recording end,
+    os_file_exists = function(path) assert(path == recording); return existing end,
+    script_log = function(_, text) message = text end,
 }
-os.execute = function(value) executed = value; return true end
+local shell_status = 0
+os.execute = function(value) executed = value; return shell_status end
 dofile(arg[1])
 script_load({processor_path = "/missing/old/obs-interview-processor", config_path = "/tmp/custom.json"})
 callback(obslua.OBS_FRONTEND_EVENT_RECORDING_STOPPED)
 assert(executed == "'" .. arg[2] .. "' prompt --config '/tmp/custom.json' '/tmp/Собес 1.mp4' >/dev/null 2>&1 &", executed)
+existing = false
+executed = nil
+callback(obslua.OBS_FRONTEND_EVENT_RECORDING_STOPPED)
+assert(executed == nil, "missing recording reached the prompt")
+assert(message == "OBS Interview: last recording file is missing")
+existing = true
+callback(obslua.OBS_FRONTEND_EVENT_RECORDING_STOPPED)
+assert(message == "OBS Interview: requested processing prompt for " .. recording)
+shell_status = 1792
+callback(obslua.OBS_FRONTEND_EVENT_RECORDING_STOPPED)
+assert(message == "OBS Interview: failed to request processing prompt for " .. recording)
 `)
 	if output, err := command.CombinedOutput(); err != nil {
-		t.Fatalf("OBS hook used an obsolete saved processor path: %v: %s", err, output)
+		t.Fatalf("OBS hook dispatched the wrong prompt request: %v: %s", err, output)
 	}
 }
 

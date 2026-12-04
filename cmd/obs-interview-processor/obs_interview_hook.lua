@@ -12,15 +12,19 @@ local function prompt_recording(path)
         obs.script_log(obs.LOG_ERROR, "OBS Interview: last recording path is empty")
         return
     end
+    if not obs.os_file_exists(path) then
+        obs.script_log(obs.LOG_ERROR, "OBS Interview: last recording file is missing")
+        return
+    end
     local command = shell_quote(processor_path)
         .. " prompt --config " .. shell_quote(config_path)
         .. " " .. shell_quote(path)
         .. " >/dev/null 2>&1 &"
-    local ok = os.execute(command)
-    if ok then
-        obs.script_log(obs.LOG_INFO, "OBS Interview: opened processing prompt for " .. path)
+    local status = os.execute(command)
+    if status == true or status == 0 then
+        obs.script_log(obs.LOG_INFO, "OBS Interview: requested processing prompt for " .. path)
     else
-        obs.script_log(obs.LOG_ERROR, "OBS Interview: failed to open processing prompt for " .. path)
+        obs.script_log(obs.LOG_ERROR, "OBS Interview: failed to request processing prompt for " .. path)
     end
 end
 
