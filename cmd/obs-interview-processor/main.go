@@ -30,6 +30,10 @@ const (
 	importerExecutableName = "SobesTech импорт записей"
 )
 
+func processorErrorLogPath(cfg config.Config) string {
+	return filepath.Join(cfg.LogsDir(), "processor-error.log")
+}
+
 func installedWorkerPath(cfg config.Config) string {
 	return filepath.Join(cfg.StateDir, "bin", workerExecutableName)
 }
@@ -287,8 +291,11 @@ func install(home string, stdout io.Writer, launchctl func(...string) ([]byte, e
 	}
 
 	luaPath := filepath.Join(home, "Library", "Application Support", "obs-studio", "scripts", "obs_interview_hook.lua")
-	lua := strings.ReplaceAll(luaHookTemplate, "__PROCESSOR_PATH__", luaEscape(installedWorker))
-	lua = strings.ReplaceAll(lua, "__CONFIG_PATH__", luaEscape(cfgPath))
+	lua := strings.NewReplacer(
+		"__PROCESSOR_PATH__", luaEscape(installedWorker),
+		"__CONFIG_PATH__", luaEscape(cfgPath),
+		"__PROCESSOR_ERROR_LOG_PATH__", luaEscape(processorErrorLogPath(cfg)),
+	).Replace(luaHookTemplate)
 	if err := writeAtomic(luaPath, []byte(lua), 0o600); err != nil {
 		return fmt.Errorf("install OBS hook: %w", err)
 	}
@@ -686,7 +693,7 @@ func launchAgentPlist(binary, cfgPath string, cfg config.Config) string {
   <string>%s</string>
 </dict>
 </plist>
-`, xmlEscape(config.LaunchAgentLabel), xmlEscape(binary), xmlEscape(cfgPath), xmlEscape(cfg.QueueDir()), xmlEscape(filepath.Join(cfg.LogsDir(), "processor.log")), xmlEscape(filepath.Join(cfg.LogsDir(), "processor-error.log")))
+`, xmlEscape(config.LaunchAgentLabel), xmlEscape(binary), xmlEscape(cfgPath), xmlEscape(cfg.QueueDir()), xmlEscape(filepath.Join(cfg.LogsDir(), "processor.log")), xmlEscape(processorErrorLogPath(cfg)))
 }
 
 func sobesTechLaunchAgentPlist(binary, cfgPath string, cfg config.Config) string {

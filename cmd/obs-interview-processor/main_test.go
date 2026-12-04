@@ -93,8 +93,10 @@ func TestIsolatedInstallReportsRegistrationFailureAndRecovers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(hook), luaEscape(installedWorkerPath(cfg))) || !strings.Contains(string(hook), luaEscape(config.DefaultPath(home))) {
-		t.Fatalf("installed hook does not point to the prepared worker and config")
+	for _, expected := range []string{installedWorkerPath(cfg), config.DefaultPath(home), processorErrorLogPath(cfg)} {
+		if !strings.Contains(string(hook), luaEscape(expected)) {
+			t.Fatalf("installed hook misses the prepared path %q", expected)
+		}
 	}
 }
 
@@ -327,53 +329,151 @@ func TestCheckInstalledBuilds(t *testing.T) {
 	}
 }
 
-func TestOBSHookRequestsPromptForExistingRecording(t *testing.T) {
+func TestOBSHookReportsPromptOutcome(t *testing.T) {
 	lua, err := exec.LookPath("lua")
 	if err != nil {
 		t.Skip("Lua interpreter is not installed")
 	}
-	worker := installedWorkerPath(config.Default("/Users/igor"))
-	source := strings.ReplaceAll(luaHookTemplate, "__PROCESSOR_PATH__", luaEscape(worker))
-	source = strings.ReplaceAll(source, "__CONFIG_PATH__", "/tmp/default.json")
-	path := filepath.Join(t.TempDir(), "hook.lua")
-	if err := os.WriteFile(path, []byte(source), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	command := exec.Command(lua, "-", path, worker)
-	command.Stdin = strings.NewReader(`
-local callback, executed, message
-local recording = "/tmp/Собес 1.mp4"
-local existing = true
+	for _, name := range []string{"failure", "success", "missing worker", "missing recording", "unavailable log"} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			worker := filepath.Join(root, "Worker's path")
+			recording := filepath.Join(root, "Собес '1'.mp4")
+			cfg := filepath.Join(root, "Custom 'config'.json")
+			errorLog := filepath.Join(root, "processor-error.log")
+			if name == "unavailable log" {
+				errorLog = filepath.Join(root, "missing logs", "processor-error.log")
+			}
+			hook := strings.NewReplacer(
+				"__PROCESSOR_PATH__", luaEscape(worker),
+				"__CONFIG_PATH__", "/tmp/default.json",
+				"__PROCESSOR_ERROR_LOG_PATH__", luaEscape(errorLog),
+			).Replace(luaHookTemplate)
+			hookPath := filepath.Join(root, "hook.lua")
+			if err := os.WriteFile(hookPath, []byte(hook), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if name != "missing recording" {
+				if err := os.WriteFile(recording, []byte("fixture"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			gate := filepath.Join(root, "gate")
+			trace, finished := filepath.Join(root, "trace"), filepath.Join(root, "finished")
+			t.Cleanup(func() { _ = os.WriteFile(gate, nil, 0o600) })
+			if name != "missing worker" {
+				const helper = `#!/bin/sh
+printf '%s\n' "$@" >> "$TRACE"
+i=0
+while [ ! -e "$GATE" ] && [ "$i" -lt 160 ]; do
+    i=$((i + 1))
+    /bin/sleep 0.05
+done
+[ -e "$GATE" ] || exit 70
+printf 'private test stderr\n' >&2
+printf 'finished\n' >> "$FINISHED"
+exit "$RESULT"
+`
+				if err := os.WriteFile(worker, []byte(helper), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			result := "0"
+			if name == "failure" {
+				result = "42"
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			command := exec.CommandContext(ctx, lua, "-", hookPath, cfg, recording, name)
+			command.Env = append(os.Environ(), "TRACE="+trace, "GATE="+gate, "FINISHED="+finished, "RESULT="+result)
+			command.Stdin = strings.NewReader(`
+local callback
 obslua = {
     OBS_FRONTEND_EVENT_RECORDING_STOPPED = 1,
     LOG_INFO = 200,
     LOG_ERROR = 100,
     obs_data_get_string = function(settings, key) return settings[key] end,
     obs_frontend_add_event_callback = function(value) callback = value end,
-    obs_frontend_get_last_recording = function() return recording end,
-    os_file_exists = function(path) assert(path == recording); return existing end,
-    script_log = function(_, text) message = text end,
+    obs_frontend_get_last_recording = function() return arg[3] end,
+    os_file_exists = function(path)
+        local file = io.open(path, "r")
+        if file then file:close(); return true end
+        return false
+    end,
+    script_log = function(level, text) print(level .. ": " .. text) end,
 }
-local shell_status = 0
-os.execute = function(value) executed = value; return shell_status end
+if arg[4] == "missing worker" or arg[4] == "missing recording" then
+    os.execute = function() error("guard reached the shell") end
+end
 dofile(arg[1])
-script_load({processor_path = "/missing/old/obs-interview-processor", config_path = "/tmp/custom.json"})
+script_load({processor_path = "/missing/old/worker", config_path = arg[2]})
+callback(2)
 callback(obslua.OBS_FRONTEND_EVENT_RECORDING_STOPPED)
-assert(executed == "'" .. arg[2] .. "' prompt --config '/tmp/custom.json' '/tmp/Собес 1.mp4' >/dev/null 2>&1 &", executed)
-existing = false
-executed = nil
-callback(obslua.OBS_FRONTEND_EVENT_RECORDING_STOPPED)
-assert(executed == nil, "missing recording reached the prompt")
-assert(message == "OBS Interview: last recording file is missing")
-existing = true
-callback(obslua.OBS_FRONTEND_EVENT_RECORDING_STOPPED)
-assert(message == "OBS Interview: requested processing prompt for " .. recording)
-shell_status = 1792
-callback(obslua.OBS_FRONTEND_EVENT_RECORDING_STOPPED)
-assert(message == "OBS Interview: failed to request processing prompt for " .. recording)
 `)
-	if output, err := command.CombinedOutput(); err != nil {
-		t.Fatalf("OBS hook dispatched the wrong prompt request: %v: %s", err, output)
+			output, err := command.CombinedOutput()
+			if err != nil {
+				t.Fatalf("callback did not return before the worker gate: %v: %s", err, output)
+			}
+			message := string(output)
+			switch name {
+			case "missing worker", "missing recording":
+				want := "100: OBS Interview: prompt worker is missing"
+				if name == "missing recording" {
+					want = "100: OBS Interview: last recording file is missing"
+				}
+				if _, err := os.Stat(trace); !strings.Contains(message, want) || !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("guard did not stop dispatch: %s (%v)", message, err)
+				}
+				return
+			case "unavailable log":
+				if !strings.Contains(message, "100: ") || !strings.Contains(message, "processor-error.log") {
+					t.Fatalf("unavailable diagnostics were not visible: %s", message)
+				}
+			default:
+				if strings.Contains(message, "100: ") || !strings.Contains(message, "requested processing prompt") {
+					t.Fatalf("incorrect dispatch report: %s", message)
+				}
+			}
+			if err := os.WriteFile(gate, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if got := readHookFile(t, finished); got != "finished\n" {
+				t.Fatalf("worker did not finish exactly once: %q", got)
+			}
+			if got, want := readHookFile(t, trace), "prompt\n--config\n"+cfg+"\n"+recording+"\n"; got != want {
+				t.Fatalf("worker arguments = %q; want %q", got, want)
+			}
+			if name == "failure" {
+				line := readHookFile(t, errorLog)
+				stamp, message, _ := strings.Cut(line, " ")
+				if _, err := time.Parse(time.RFC3339, stamp); err != nil || !strings.HasSuffix(stamp, "Z") ||
+					message != "OBS Interview: processing prompt failed (exit 42)\n" {
+					t.Fatalf("invalid sanitized failure receipt: %q", line)
+				}
+			} else if output, err := os.ReadFile(errorLog); len(output) != 0 || (err != nil && !errors.Is(err, os.ErrNotExist)) {
+				t.Fatalf("successful request left a failure receipt: %q, %v", output, err)
+			}
+			for _, private := range []string{recording, cfg, "private test stderr"} {
+				if strings.Contains(message, private) {
+					t.Fatal("OBS log included private fixture content")
+				}
+			}
+		})
+	}
+}
+
+func readHookFile(t *testing.T, path string) string {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		data, err := os.ReadFile(path)
+		if strings.HasSuffix(string(data), "\n") {
+			return string(data)
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no complete receipt at %s: %v", filepath.Base(path), err)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 

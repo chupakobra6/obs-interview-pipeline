@@ -2,6 +2,7 @@ obs = obslua
 
 local processor_path = "__PROCESSOR_PATH__"
 local config_path = "__CONFIG_PATH__"
+local processor_error_log_path = "__PROCESSOR_ERROR_LOG_PATH__"
 
 local function shell_quote(value)
     return "'" .. string.gsub(value, "'", "'\\''") .. "'"
@@ -16,15 +17,30 @@ local function prompt_recording(path)
         obs.script_log(obs.LOG_ERROR, "OBS Interview: last recording file is missing")
         return
     end
-    local command = shell_quote(processor_path)
+    if not obs.os_file_exists(processor_path) then
+        obs.script_log(obs.LOG_ERROR, "OBS Interview: prompt worker is missing; check the pipeline installation")
+        return
+    end
+
+    local request = shell_quote(processor_path)
         .. " prompt --config " .. shell_quote(config_path)
         .. " " .. shell_quote(path)
-        .. " >/dev/null 2>&1 &"
-    local status = os.execute(command)
+    local log = shell_quote(processor_error_log_path)
+    -- The launch result belongs to the detached shell. OBS waits only for dispatch.
+    local command = "umask 077; log_status=0; "
+        .. "( : >> " .. log .. " ) 2>/dev/null || log_status=3; "
+        .. "( " .. request
+        .. " || { code=$?; printf '%s OBS Interview: processing prompt failed (exit %s)\\n'"
+        .. " \"$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ)\" \"$code\" >> " .. log .. "; }"
+        .. " ) </dev/null >/dev/null 2>&1 & "
+        .. "[ \"$?\" -eq 0 ] || exit 1; exit \"$log_status\""
+    local status, _, code = os.execute(command)
     if status == true or status == 0 then
-        obs.script_log(obs.LOG_INFO, "OBS Interview: requested processing prompt for " .. path)
+        obs.script_log(obs.LOG_INFO, "OBS Interview: requested processing prompt")
+    elseif code == 3 or status == 3 * 256 then
+        obs.script_log(obs.LOG_ERROR, "OBS Interview: requested processing prompt, but processor-error.log is unavailable")
     else
-        obs.script_log(obs.LOG_ERROR, "OBS Interview: failed to request processing prompt for " .. path)
+        obs.script_log(obs.LOG_ERROR, "OBS Interview: could not dispatch the processing prompt")
     end
 end
 
