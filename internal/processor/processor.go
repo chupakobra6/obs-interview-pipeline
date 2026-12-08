@@ -12,7 +12,6 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/chupakobra6/obs-interview-pipeline/internal/asr"
@@ -121,16 +120,7 @@ func (c FFmpegCompressor) command(inputPath, outputPath string, source media.Pro
 	}
 	args = append(args, "-map", "0:v:0", "-map_metadata", "0", "-map_chapters", "0")
 	if options.AudioMode == policy.AudioMerge && source.AudioCount() > 1 {
-		inputs := make([]string, 0, source.AudioCount())
-		preparation := make([]string, 0, source.AudioCount())
-		for index := 0; index < source.AudioCount(); index++ {
-			preparation = append(preparation, fmt.Sprintf("[%d:a:%d]aresample=48000:async=1:first_pts=0,aformat=channel_layouts=stereo[a%d]", index+1, index, index))
-			inputs = append(inputs, fmt.Sprintf("[a%d]", index))
-		}
-		// A fixed gain keeps the remaining tracks at the same level when a
-		// microphone track ends. Verification mixes decoded tracks independently.
-		audioFilter := strings.Join(preparation, ";") + fmt.Sprintf(";%samix=inputs=%d:duration=longest:normalize=0,volume=1/%d[aout]", strings.Join(inputs, ""), source.AudioCount(), source.AudioCount())
-		args = append(args, "-filter_complex", audioFilter, "-map", "[aout]")
+		args = append(args, "-filter_complex", mergedAudioFilter(source.AudioCount(), 1), "-map", "[aout]")
 	} else {
 		for index := 0; index < source.AudioCount(); index++ {
 			args = append(args, "-map", fmt.Sprintf("%d:a:%d", index+1, index))
@@ -167,6 +157,18 @@ func (c FFmpegCompressor) command(inputPath, outputPath string, source media.Pro
 	return compression, args, nil
 }
 
+func mergedAudioFilter(trackCount, firstInput int) string {
+	inputs := make([]string, 0, trackCount)
+	preparation := make([]string, 0, trackCount)
+	for index := range trackCount {
+		preparation = append(preparation, fmt.Sprintf("[%d:a:%d]aresample=48000:async=1:first_pts=0,aformat=channel_layouts=stereo[a%d]", firstInput+index, index, index))
+		inputs = append(inputs, fmt.Sprintf("[a%d]", index))
+	}
+	// A fixed gain keeps the remaining tracks at the same level when a
+	// microphone track ends. Verification mixes decoded tracks independently.
+	return strings.Join(preparation, ";") + fmt.Sprintf(";%samix=inputs=%d:duration=longest:normalize=0,volume=1/%d[aout]", strings.Join(inputs, ""), trackCount, trackCount)
+}
+
 func (c FFmpegCompressor) videoBitrateKbps(source media.Probe, outputAudioTracks, audioBitrateKbps int) (int, error) {
 	duration := source.DurationSeconds()
 	if duration <= 0 || source.SizeBytes() <= 0 {
@@ -199,7 +201,7 @@ type Pipeline struct {
 type Result struct {
 	SourcePath        string                  `json:"source_path"`
 	FinalDir          string                  `json:"final_dir"`
-	VideoPath         string                  `json:"video_path"`
+	VideoPath         string                  `json:"video_path,omitempty"`
 	TranscriptPath    string                  `json:"transcript_path"`
 	ManifestPath      string                  `json:"manifest_path"`
 	SourceBytes       int64                   `json:"source_bytes"`
@@ -214,7 +216,7 @@ type Result struct {
 type manifest struct {
 	Version           int                     `json:"version"`
 	SourcePath        string                  `json:"source_path"`
-	SourceIdentity    sourceIdentity          `json:"source_identity"`
+	SourceIdentity    media.FileIdentity      `json:"source_identity"`
 	SourceProbe       media.Probe             `json:"source_probe"`
 	OutputProbe       media.Probe             `json:"output_probe"`
 	ASR               asr.Result              `json:"asr"`
@@ -222,13 +224,6 @@ type manifest struct {
 	AudioVerification media.AudioVerification `json:"audio_verification"`
 	Options           policy.Options          `json:"options"`
 	CompletedAt       time.Time               `json:"completed_at"`
-}
-
-type sourceIdentity struct {
-	Device             uint64 `json:"device"`
-	Inode              uint64 `json:"inode"`
-	SizeBytes          int64  `json:"size_bytes"`
-	ModifiedAtUnixNano int64  `json:"modified_at_unix_nano"`
 }
 
 type compressionSettings struct {
@@ -242,7 +237,7 @@ type compressionSettings struct {
 type compressionCheckpoint struct {
 	Version           int                     `json:"version"`
 	SourcePath        string                  `json:"source_path"`
-	SourceIdentity    sourceIdentity          `json:"source_identity"`
+	SourceIdentity    media.FileIdentity      `json:"source_identity"`
 	SourceProbe       media.Probe             `json:"source_probe"`
 	OutputProbe       media.Probe             `json:"output_probe"`
 	Compression       Compression             `json:"compression"`
@@ -263,6 +258,12 @@ func New(cfg config.Config) Pipeline {
 }
 
 func (p Pipeline) Process(ctx context.Context, inputPath string, options policy.Options) (Result, error) {
+	return p.ProcessWithSource(ctx, inputPath, options, nil)
+}
+
+// ProcessWithSource binds queued transcript-only work to the selected recording.
+// Direct processing captures the identity as it starts.
+func (p Pipeline) ProcessWithSource(ctx context.Context, inputPath string, options policy.Options, expectedSource *media.FileIdentity) (Result, error) {
 	if err := options.Validate(); err != nil {
 		return Result{}, err
 	}
@@ -275,6 +276,9 @@ func (p Pipeline) Process(ctx context.Context, inputPath string, options policy.
 		return Result{}, fmt.Errorf("input filename has no stem")
 	}
 	finalDir := filepath.Join(p.Config.OutputDir, stem)
+	if options.TranscriptOnly {
+		return p.processTranscriptOnly(ctx, resolvedInput, finalDir, options, expectedSource)
+	}
 	finalVideo := filepath.Join(finalDir, "recording.mp4")
 	finalTranscript := filepath.Join(finalDir, "transcript.md")
 	finalManifest := filepath.Join(finalDir, "manifest.json")
@@ -284,7 +288,7 @@ func (p Pipeline) Process(ctx context.Context, inputPath string, options policy.
 	} else if !os.IsNotExist(err) {
 		return Result{}, fmt.Errorf("inspect final directory: %w", err)
 	}
-	initialSourceIdentity, err := inspectSourceIdentity(resolvedInput)
+	initialSourceIdentity, err := media.InspectFileIdentity(resolvedInput)
 	if err != nil {
 		return Result{}, err
 	}
@@ -335,16 +339,9 @@ func (p Pipeline) Process(ctx context.Context, inputPath string, options policy.
 		// Harvest reads one audio stream. Use the verified mix so that ASR hears all voices.
 		asrInput = tempVideo
 	}
-	asrTimeout := transcriptionTimeout(sourceProbe.DurationSeconds())
-	asrCtx, cancelASR := context.WithTimeout(ctx, asrTimeout)
-	asrResult, err := p.Transcriber.Transcribe(asrCtx, asrInput, workDir)
-	asrContextErr := asrCtx.Err()
-	cancelASR()
+	asrResult, err := transcribeWithTimeout(ctx, p.Transcriber.Transcribe, asrInput, workDir, sourceProbe.DurationSeconds())
 	if err != nil {
-		if errors.Is(asrContextErr, context.DeadlineExceeded) {
-			return Result{}, fmt.Errorf("transcribe exceeded %s safety timeout: %w", asrTimeout, err)
-		}
-		return Result{}, fmt.Errorf("transcribe: %w", err)
+		return Result{}, err
 	}
 	if err := writeTranscript(tempTranscript, stem, asrResult); err != nil {
 		return Result{}, err
@@ -437,7 +434,7 @@ func (p Pipeline) ensureCompression(
 	tempDir string,
 	videoPath string,
 	checkpointPath string,
-	sourceIdentity sourceIdentity,
+	sourceIdentity media.FileIdentity,
 	sourceProbe media.Probe,
 	options policy.Options,
 ) (Compression, media.Probe, media.AudioVerification, error) {
@@ -513,7 +510,7 @@ func allowedAudioBitrate(initial, actual int) bool {
 	return false
 }
 
-func (p Pipeline) compressAttempts(ctx context.Context, inputPath, videoPath string, identity sourceIdentity, source media.Probe, options policy.Options) (Compression, media.Probe, media.AudioVerification, error) {
+func (p Pipeline) compressAttempts(ctx context.Context, inputPath, videoPath string, identity media.FileIdentity, source media.Probe, options policy.Options) (Compression, media.Probe, media.AudioVerification, error) {
 	if p.VerifyAudio == nil {
 		return Compression{}, media.Probe{}, media.AudioVerification{}, fmt.Errorf("audio verifier is unavailable; source must be kept")
 	}
@@ -602,7 +599,7 @@ func (p Pipeline) validCompressionCheckpoint(
 	checkpointPath string,
 	videoPath string,
 	inputPath string,
-	sourceIdentity sourceIdentity,
+	sourceIdentity media.FileIdentity,
 	sourceProbe media.Probe,
 	options policy.Options,
 	settings compressionSettings,
@@ -674,6 +671,20 @@ func transcriptionTimeout(durationSeconds float64) time.Duration {
 	return stageTimeout(durationSeconds, 5, minimumTranscriptionTimeout)
 }
 
+func transcribeWithTimeout(ctx context.Context, transcribe func(context.Context, string, string) (asr.Result, error), input, workDir string, durationSeconds float64) (asr.Result, error) {
+	timeout := transcriptionTimeout(durationSeconds)
+	asrCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	result, err := transcribe(asrCtx, input, workDir)
+	if errors.Is(asrCtx.Err(), context.DeadlineExceeded) {
+		return asr.Result{}, fmt.Errorf("transcribe exceeded %s safety timeout: %w", timeout, errors.Join(err, asrCtx.Err()))
+	}
+	if err != nil {
+		return asr.Result{}, fmt.Errorf("transcribe: %w", err)
+	}
+	return result, nil
+}
+
 func stageTimeout(durationSeconds, realtimeDivisor float64, minimum time.Duration) time.Duration {
 	if durationSeconds <= 0 {
 		return minimum
@@ -729,7 +740,7 @@ func (p Pipeline) finishExisting(ctx context.Context, inputPath, finalDir, video
 	if err := saved.AudioVerification.ValidateOutput(ctx, videoPath); err != nil {
 		return Result{}, fmt.Errorf("existing output lacks valid audio preservation proof; source kept: %w", err)
 	}
-	currentIdentity, identityErr := inspectSourceIdentity(inputPath)
+	currentIdentity, identityErr := media.InspectFileIdentity(inputPath)
 	if errors.Is(identityErr, os.ErrNotExist) {
 		if !options.DeleteSource {
 			return Result{}, fmt.Errorf("source is unavailable for a keep-source result: %w", identityErr)
@@ -786,28 +797,8 @@ func resultFromManifest(inputPath, finalDir, videoPath, transcriptPath, manifest
 	}
 }
 
-func inspectSourceIdentity(path string) (sourceIdentity, error) {
-	info, err := os.Stat(path)
-	if err != nil {
-		return sourceIdentity{}, fmt.Errorf("stat source identity: %w", err)
-	}
-	if !info.Mode().IsRegular() || info.Size() <= 0 {
-		return sourceIdentity{}, fmt.Errorf("source identity requires a non-empty regular file")
-	}
-	stat, ok := info.Sys().(*syscall.Stat_t)
-	if !ok {
-		return sourceIdentity{}, fmt.Errorf("source identity is unavailable")
-	}
-	return sourceIdentity{
-		Device:             uint64(stat.Dev),
-		Inode:              uint64(stat.Ino),
-		SizeBytes:          info.Size(),
-		ModifiedAtUnixNano: info.ModTime().UnixNano(),
-	}, nil
-}
-
-func validateSourceIdentity(path string, expected sourceIdentity) error {
-	actual, err := inspectSourceIdentity(path)
+func validateSourceIdentity(path string, expected media.FileIdentity) error {
+	actual, err := media.InspectFileIdentity(path)
 	if err != nil {
 		return err
 	}
@@ -817,7 +808,7 @@ func validateSourceIdentity(path string, expected sourceIdentity) error {
 	return nil
 }
 
-func removeSourceIfUnchanged(path string, expected sourceIdentity, remove RemoveFunc) error {
+func removeSourceIfUnchanged(path string, expected media.FileIdentity, remove RemoveFunc) error {
 	if err := validateSourceIdentity(path, expected); err != nil {
 		return fmt.Errorf("refuse to delete source: %w", err)
 	}
@@ -889,7 +880,11 @@ func transcriptPayload(title string, result asr.Result) ([]byte, error) {
 	} else if text == "" {
 		return nil, fmt.Errorf("ASR reported speech but returned an empty transcript")
 	}
-	return []byte(fmt.Sprintf("# Расшифровка: %s\n\n%s\n", title, text)), nil
+	return []byte(transcriptHeader(title) + text + "\n"), nil
+}
+
+func transcriptHeader(title string) string {
+	return "# Расшифровка: " + title + "\n\n"
 }
 
 func writeJSON(path string, value any) error {

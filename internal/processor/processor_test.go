@@ -732,7 +732,7 @@ func TestPipelineRefusesDeletionForChangedSourceBytesWithSameIdentity(t *testing
 	if _, err := p.Process(context.Background(), source, opts); err == nil {
 		t.Fatal("expected deletion failure")
 	}
-	before, err := inspectSourceIdentity(source)
+	before, err := media.InspectFileIdentity(source)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -748,7 +748,7 @@ func TestPipelineRefusesDeletionForChangedSourceBytesWithSameIdentity(t *testing
 	if err := os.Chtimes(source, info.ModTime(), info.ModTime()); err != nil {
 		t.Fatal(err)
 	}
-	after, err := inspectSourceIdentity(source)
+	after, err := media.InspectFileIdentity(source)
 	if err != nil {
 		t.Fatal(err)
 	}

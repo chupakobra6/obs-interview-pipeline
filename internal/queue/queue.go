@@ -14,22 +14,24 @@ import (
 	"time"
 
 	"github.com/chupakobra6/obs-interview-pipeline/internal/config"
+	"github.com/chupakobra6/obs-interview-pipeline/internal/media"
 	"github.com/chupakobra6/obs-interview-pipeline/internal/policy"
 )
 
 type Job struct {
-	ID         string         `json:"id"`
-	Path       string         `json:"path"`
-	Options    policy.Options `json:"options"`
-	EnqueuedAt time.Time      `json:"enqueued_at"`
-	FinishedAt time.Time      `json:"finished_at,omitempty"`
-	Error      string         `json:"error,omitempty"`
-	Output     *Output        `json:"output,omitempty"`
+	ID         string              `json:"id"`
+	Path       string              `json:"path"`
+	Options    policy.Options      `json:"options"`
+	Source     *media.FileIdentity `json:"source_identity,omitempty"`
+	EnqueuedAt time.Time           `json:"enqueued_at"`
+	FinishedAt time.Time           `json:"finished_at,omitempty"`
+	Error      string              `json:"error,omitempty"`
+	Output     *Output             `json:"output,omitempty"`
 }
 
 type Output struct {
 	FinalDir       string `json:"final_dir"`
-	VideoPath      string `json:"video_path"`
+	VideoPath      string `json:"video_path,omitempty"`
 	TranscriptPath string `json:"transcript_path"`
 	ManifestPath   string `json:"manifest_path"`
 }
@@ -62,6 +64,13 @@ func Enqueue(cfg config.Config, inputPath string, options policy.Options) (Job, 
 	hash := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%d\x00%d", absPath, info.ModTime().UnixNano(), info.Size())))
 	id := fmt.Sprintf("%020d-%s", time.Now().UnixNano(), hex.EncodeToString(hash[:6]))
 	job := Job{ID: id, Path: absPath, Options: options, EnqueuedAt: time.Now()}
+	if options.TranscriptOnly {
+		identity, err := media.IdentifyFile(info)
+		if err != nil {
+			return Job{}, err
+		}
+		job.Source = &identity
+	}
 	if err := publishQueuedJob(cfg, job); err != nil {
 		return Job{}, err
 	}
@@ -110,6 +119,9 @@ func Read(path string) (Job, error) {
 	}
 	if err := job.Options.Validate(); err != nil {
 		return Job{}, fmt.Errorf("job options: %w", err)
+	}
+	if job.Options.TranscriptOnly && job.Source == nil {
+		return Job{}, fmt.Errorf("transcript-only job has no source identity")
 	}
 	return job, nil
 }

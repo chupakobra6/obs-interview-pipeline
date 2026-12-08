@@ -78,11 +78,20 @@ let alert = NSAlert()
 alert.alertStyle = .informational
 alert.messageText = "Обработать запись?"
 alert.informativeText = URL(fileURLWithPath: arguments.recording).lastPathComponent
+if !arguments.discardOnSkip {
+    alert.informativeText += "\n«Только расшифровка» удалит исходную запись после проверки. Видео не сохранится."
+}
 alert.accessoryView = choices
 alert.addButton(withTitle: "Сжать и расшифровать")
-alert.addButton(withTitle: "Оставить без обработки")
+let skip = alert.addButton(withTitle: "Оставить без обработки")
+skip.keyEquivalent = "\u{1b}"
+if !arguments.discardOnSkip {
+    alert.addButton(withTitle: "Только расшифровка")
+}
 
-guard alert.runModal() == .alertFirstButtonReturn else {
+let response = alert.runModal()
+let transcriptOnly = !arguments.discardOnSkip && response == .alertThirdButtonReturn
+guard response == .alertFirstButtonReturn || transcriptOnly else {
     if arguments.discardOnSkip {
         do {
             try FileManager.default.removeItem(atPath: arguments.recording)
@@ -97,13 +106,11 @@ guard alert.runModal() == .alertFirstButtonReturn else {
 let task = Process()
 let errorPipe = Pipe()
 task.executableURL = URL(fileURLWithPath: arguments.processor)
-task.arguments = [
-    "enqueue",
-    "--config", arguments.config,
+let options = transcriptOnly ? ["--transcript-only"] : [
     "--delete-source=\(deleteSource.state == .on)",
     "--audio-mode=\(mergeAudio.state == .on ? "merge" : "preserve")",
-    arguments.recording,
 ]
+task.arguments = ["enqueue", "--config", arguments.config] + options + [arguments.recording]
 task.standardError = errorPipe
 
 do {

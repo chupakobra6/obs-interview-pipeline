@@ -229,6 +229,7 @@ func loadJobArgs(home, name string, args []string) (config.Config, policy.Option
 	path := flags.String("config", config.DefaultPath(home), "config path")
 	deleteSource := flags.Bool("delete-source", false, "delete source after successful validation")
 	audioMode := flags.String("audio-mode", policy.AudioPreserve, "audio mode: preserve or merge")
+	transcriptOnly := flags.Bool("transcript-only", false, "keep only a verified transcript and delete the source")
 	if err := flags.Parse(args); err != nil {
 		return config.Config{}, policy.Options{}, nil, err
 	}
@@ -236,16 +237,24 @@ func loadJobArgs(home, name string, args []string) (config.Config, policy.Option
 	if err != nil {
 		return config.Config{}, policy.Options{}, nil, err
 	}
-	deleteWasSet := false
+	deleteWasSet, audioWasSet := false, false
 	flags.Visit(func(item *flag.Flag) {
-		if item.Name == "delete-source" {
+		switch item.Name {
+		case "delete-source":
 			deleteWasSet = true
+		case "audio-mode":
+			audioWasSet = true
 		}
 	})
-	if !deleteWasSet {
+	if *transcriptOnly {
+		if deleteWasSet || audioWasSet {
+			return config.Config{}, policy.Options{}, nil, fmt.Errorf("--transcript-only cannot be combined with --delete-source or --audio-mode")
+		}
+		*deleteSource, *audioMode = true, ""
+	} else if !deleteWasSet {
 		*deleteSource = cfg.DeleteSourceOnSuccess
 	}
-	options := policy.Options{DeleteSource: *deleteSource, AudioMode: *audioMode}
+	options := policy.Options{DeleteSource: *deleteSource, AudioMode: *audioMode, TranscriptOnly: *transcriptOnly}
 	if err := options.Validate(); err != nil {
 		return config.Config{}, policy.Options{}, nil, err
 	}
@@ -470,7 +479,7 @@ func runQueue(ctx context.Context, cfg config.Config, stdout, stderr io.Writer) 
 				continue
 			}
 			fmt.Fprintf(stdout, "%s processing %s\n", time.Now().Format(time.RFC3339), job.Path)
-			result, processErr := pipeline.Process(ctx, job.Path, job.Options)
+			result, processErr := pipeline.ProcessWithSource(ctx, job.Path, job.Options, job.Source)
 			if err := ctx.Err(); processErr != nil && err != nil {
 				return err
 			}
@@ -491,7 +500,11 @@ func runQueue(ctx context.Context, cfg config.Config, stdout, stderr io.Writer) 
 				continue
 			}
 			fmt.Fprintf(stdout, "%s completed %s -> %s (%d -> %d bytes)\n", time.Now().Format(time.RFC3339), job.Path, result.FinalDir, result.SourceBytes, result.OutputBytes)
-			if notifyErr := notify(cfg, "Запись OBS обработана", filepath.Base(job.Path)+" — видео и расшифровка готовы", result.FinalDir); notifyErr != nil {
+			message := "видео и расшифровка готовы"
+			if job.Options.TranscriptOnly {
+				message = "расшифровка проверена, запись удалена"
+			}
+			if notifyErr := notify(cfg, "Запись OBS обработана", filepath.Base(job.Path)+" – "+message, result.FinalDir); notifyErr != nil {
 				fmt.Fprintf(stderr, "%s notification failed: %v\n", time.Now().Format(time.RFC3339), notifyErr)
 			}
 		}
@@ -792,7 +805,7 @@ func writeAtomic(path string, payload []byte, mode os.FileMode) error {
 }
 
 func usage(out io.Writer) {
-	fmt.Fprintln(out, "usage: obs-interview-processor <install|doctor|prompt|enqueue|import-sobestech|run-queue|process> [--config path] [--delete-source bool] [--audio-mode preserve|merge] [recording]")
+	fmt.Fprintln(out, "usage: obs-interview-processor <install|doctor|prompt|enqueue|import-sobestech|run-queue|process> [--config path] [--transcript-only | --delete-source bool --audio-mode preserve|merge] [recording]")
 	fmt.Fprintln(out, "       obs-interview-processor status [--config path] <job-id>")
 }
 

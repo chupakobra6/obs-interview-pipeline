@@ -526,6 +526,16 @@ func TestLoadJobArgsUsesConfigDefaultAndExplicitChoices(t *testing.T) {
 	if explicit.DeleteSource || explicit.AudioMode != policy.AudioMerge {
 		t.Fatalf("explicit options = %+v", explicit)
 	}
+
+	_, transcript, _, err := loadJobArgs(home, "test", []string{"--config", cfgPath, "--transcript-only", "recording.mp4"})
+	if err != nil || transcript != (policy.Options{TranscriptOnly: true, DeleteSource: true}) {
+		t.Fatalf("transcript-only options = %+v, error = %v", transcript, err)
+	}
+	for _, conflict := range []string{"--delete-source=false", "--audio-mode=merge"} {
+		if _, _, _, err := loadJobArgs(home, "test", []string{"--config", cfgPath, "--transcript-only", conflict, "recording.mp4"}); err == nil {
+			t.Fatalf("transcript-only accepted conflicting option %s", conflict)
+		}
+	}
 }
 
 func TestApplicationPath(t *testing.T) {

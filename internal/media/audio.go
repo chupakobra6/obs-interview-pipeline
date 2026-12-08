@@ -27,7 +27,7 @@ const (
 	audioActiveRMS               = 0.00031622776601683794 // -70 dBFS.
 	audioMinimumCorrelation      = 0.85
 	audioDurationToleranceFrames = 7200 // AAC padding and resampling: 150 ms.
-	maxAudioTracks               = 16
+	MaxAudioTracks               = 16
 )
 
 // AudioQualityError reports a decoded signal mismatch that a higher AAC bitrate
@@ -54,6 +54,7 @@ type AudioVerification struct {
 	Algorithm              string  `json:"algorithm"`
 	Complete               bool    `json:"complete"`
 	Merge                  bool    `json:"merge"`
+	MonoCompatible         bool    `json:"mono_compatible,omitempty"`
 	SourceTracks           int     `json:"source_tracks"`
 	OutputTracks           int     `json:"output_tracks"`
 	SampleRate             int     `json:"sample_rate"`
@@ -73,7 +74,7 @@ func (v AudioVerification) ValidateOutput(ctx context.Context, path string) erro
 	if err := v.validateProof(); err != nil {
 		return err
 	}
-	digest, err := audioSHA256(ctx, path)
+	digest, err := FileSHA256(ctx, path)
 	if err != nil {
 		return err
 	}
@@ -88,7 +89,7 @@ func (v AudioVerification) ValidateSource(ctx context.Context, path string) erro
 	if err := v.validateProof(); err != nil {
 		return err
 	}
-	digest, err := audioSHA256(ctx, path)
+	digest, err := FileSHA256(ctx, path)
 	if err != nil {
 		return err
 	}
@@ -98,11 +99,22 @@ func (v AudioVerification) ValidateSource(ctx context.Context, path string) erro
 	return nil
 }
 
+// TranscriptionDuration requires proof that all source tracks reached the ASR mix.
+func (v AudioVerification) TranscriptionDuration(sourceTracks int) (float64, error) {
+	if err := v.validateProof(); err != nil {
+		return 0, err
+	}
+	if !v.Merge || !v.MonoCompatible || v.SourceTracks != sourceTracks || v.ActiveWindows == 0 {
+		return 0, fmt.Errorf("audio verification did not prove an active, mono-compatible mix of all source tracks")
+	}
+	return float64(v.OutputSamples[0]) / audioRate, nil
+}
+
 func (v AudioVerification) validateProof() error {
 	if v.Version != AudioVerificationVersion || v.Algorithm != AudioVerificationAlgorithm || !v.Complete || v.SampleRate != audioRate || v.WindowMilliseconds != audioWindowMilliseconds {
 		return fmt.Errorf("missing, incomplete or unsupported audio verification")
 	}
-	if v.SourceTracks < 1 || v.SourceTracks > maxAudioTracks || v.OutputTracks < 1 || len(v.SourceSamples) != v.SourceTracks || len(v.OutputSamples) != v.OutputTracks || (v.Merge && v.OutputTracks != 1) || (!v.Merge && v.OutputTracks != v.SourceTracks) {
+	if v.SourceTracks < 1 || v.SourceTracks > MaxAudioTracks || v.OutputTracks < 1 || len(v.SourceSamples) != v.SourceTracks || len(v.OutputSamples) != v.OutputTracks || (v.Merge && v.OutputTracks != 1) || (!v.Merge && v.OutputTracks != v.SourceTracks) {
 		return fmt.Errorf("invalid audio verification track coverage")
 	}
 	minFrames := int64(math.MaxInt64)
@@ -151,8 +163,16 @@ func (v AudioVerification) validateProof() error {
 // are summed here, independently of the encoder's mixing filter. Memory is
 // bounded by 200 ms PCM blocks; keep uses two processes, merge at most 17.
 func VerifyAudio(ctx context.Context, ffmpeg, input, output string, source, outputProbe Probe, merge bool) (AudioVerification, error) {
+	return verifyAudio(ctx, ffmpeg, input, output, source, outputProbe, merge, false)
+}
+
+func VerifyTranscriptionMix(ctx context.Context, ffmpeg, input, output string, source, outputProbe Probe) (AudioVerification, error) {
+	return verifyAudio(ctx, ffmpeg, input, output, source, outputProbe, true, true)
+}
+
+func verifyAudio(ctx context.Context, ffmpeg, input, output string, source, outputProbe Probe, merge, checkMono bool) (AudioVerification, error) {
 	v := AudioVerification{Version: AudioVerificationVersion, Algorithm: AudioVerificationAlgorithm, Merge: merge, SourceTracks: source.AudioCount(), OutputTracks: outputProbe.AudioCount(), SampleRate: audioRate, WindowMilliseconds: audioWindowMilliseconds, MinimumCorrelation: 1}
-	if v.SourceTracks < 1 || v.SourceTracks > maxAudioTracks || (!merge && v.SourceTracks != v.OutputTracks) || (merge && v.OutputTracks != 1) {
+	if v.SourceTracks < 1 || v.SourceTracks > MaxAudioTracks || (!merge && v.SourceTracks != v.OutputTracks) || (merge && v.OutputTracks != 1) {
 		return v, fmt.Errorf("unsupported audio verification track counts")
 	}
 	for _, p := range []Probe{source, outputProbe} {
@@ -169,18 +189,18 @@ func VerifyAudio(ctx context.Context, ffmpeg, input, output string, source, outp
 	if !before.Mode().IsRegular() {
 		return v, fmt.Errorf("audio output is not a regular file")
 	}
-	v.SourceSHA256, err = audioSHA256(ctx, input)
+	v.SourceSHA256, err = FileSHA256(ctx, input)
 	if err != nil {
 		return v, err
 	}
-	v.OutputSHA256, err = audioSHA256(ctx, output)
+	v.OutputSHA256, err = FileSHA256(ctx, output)
 	if err != nil {
 		return v, err
 	}
 	v.SourceSamples = make([]int64, v.SourceTracks)
 	v.OutputSamples = make([]int64, v.OutputTracks)
 	if merge {
-		err = verifyAudioGroup(ctx, ffmpeg, input, output, source.Audios(), outputProbe.Audios()[0], &v, 0, true)
+		err = verifyAudioGroup(ctx, ffmpeg, input, output, source.Audios(), outputProbe.Audios()[0], &v, 0, checkMono)
 	} else {
 		for i, s := range source.Audios() {
 			if err = verifyAudioGroup(ctx, ffmpeg, input, output, []Stream{s}, outputProbe.Audios()[i], &v, i, false); err != nil {
@@ -194,7 +214,7 @@ func VerifyAudio(ctx context.Context, ffmpeg, input, output string, source, outp
 		minFrames = min(minFrames, n)
 	}
 	v.MinimumDurationSeconds = float64(minFrames) / audioRate
-	outputDigest, err := audioSHA256(ctx, output)
+	outputDigest, err := FileSHA256(ctx, output)
 	if err != nil {
 		return v, err
 	}
@@ -208,7 +228,7 @@ func VerifyAudio(ctx context.Context, ffmpeg, input, output string, source, outp
 	if !os.SameFile(before, after) || before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) {
 		return v, fmt.Errorf("audio output changed during verification")
 	}
-	sourceDigest, err := audioSHA256(ctx, input)
+	sourceDigest, err := FileSHA256(ctx, input)
 	if err != nil {
 		return v, err
 	}
@@ -237,6 +257,7 @@ func VerifyAudio(ctx context.Context, ffmpeg, input, output string, source, outp
 		}
 	}
 	v.Complete = true
+	v.MonoCompatible = checkMono
 	if err = v.validateProof(); err != nil {
 		v.Complete = false
 		return v, err
@@ -255,7 +276,7 @@ func validateDecodedAudioEnd(name string, stream Stream, frames int64) error {
 	return nil
 }
 
-func verifyAudioGroup(ctx context.Context, ffmpeg, input, output string, sources []Stream, out Stream, v *AudioVerification, index int, merge bool) error {
+func verifyAudioGroup(ctx context.Context, ffmpeg, input, output string, sources []Stream, out Stream, v *AudioVerification, index int, checkMono bool) error {
 	groupCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	decoders := make([]*audioDecoder, 0, len(sources)+1)
@@ -295,11 +316,14 @@ func verifyAudioGroup(ctx context.Context, ffmpeg, input, output string, sources
 			n := len(samples)
 			longest = max(longest, n)
 			sourceIndex := index
-			if merge {
+			if v.Merge {
 				sourceIndex = i
 			}
 			v.SourceSamples[sourceIndex] += int64(n / 2)
 			if dec.done {
+				if checkMono && len(dec.stderr.data) != 0 {
+					return fmt.Errorf("source audio stream %d reported a decode error: %s", sources[i].Index, strings.TrimSpace(string(dec.stderr.data)))
+				}
 				if err := validateDecodedAudioEnd("source", sources[i], v.SourceSamples[sourceIndex]); err != nil {
 					return err
 				}
@@ -322,6 +346,9 @@ func verifyAudioGroup(ctx context.Context, ffmpeg, input, output string, sources
 		}
 		v.OutputSamples[index] += int64(len(samples) / 2)
 		if d.done {
+			if checkMono && len(d.stderr.data) != 0 {
+				return fmt.Errorf("ASR mix reported a decode error: %s", strings.TrimSpace(string(d.stderr.data)))
+			}
 			if err := validateDecodedAudioEnd("output", out, v.OutputSamples[index]); err != nil {
 				return err
 			}
@@ -340,7 +367,7 @@ func verifyAudioGroup(ctx context.Context, ffmpeg, input, output string, sources
 			refRMS := audioChannelRMS(ref, channel)
 			outputRMS := audioChannelRMS(got, channel)
 			strongestRMS := math.Sqrt(strongestChannelEnergy[channel] / float64(longest/2))
-			if merge && strongestRMS > audioActiveRMS && refRMS < strongestRMS/float64(len(sources))*0.05 {
+			if v.Merge && strongestRMS > audioActiveRMS && refRMS < strongestRMS/float64(len(sources))*0.05 {
 				return fmt.Errorf("audio merge cancellation at %.3fs channel %d", float64(window*audioWindowMilliseconds)/1000, channel)
 			}
 			if refRMS <= activeThreshold {
@@ -362,10 +389,28 @@ func verifyAudioGroup(ctx context.Context, ffmpeg, input, output string, sources
 			}
 		}
 		if active {
+			if checkMono && monoCancellation(got, activeThreshold) {
+				return fmt.Errorf("ASR downmix would cancel active audio at %.3fs", float64(window*audioWindowMilliseconds)/1000)
+			}
 			v.ActiveWindows++
 		}
 	}
 	return nil
+}
+
+// Whisper reads stereo as mono. Reject active windows in which that fold
+// would suppress most of the stronger channel (for example, inverted stereo).
+func monoCancellation(samples []float64, activeThreshold float64) bool {
+	strongest := math.Max(audioChannelRMS(samples, 0), audioChannelRMS(samples, 1))
+	if strongest <= activeThreshold {
+		return false
+	}
+	var sum float64
+	for i := 0; i < len(samples); i += 2 {
+		mono := (samples[i] + samples[i+1]) / 2
+		sum += mono * mono
+	}
+	return math.Sqrt(sum/float64(len(samples)/2)) < strongest*0.25
 }
 
 func audioChannelRMS(samples []float64, channel int) float64 {
@@ -564,7 +609,7 @@ func (d *audioDecoder) close() {
 	<-d.waitDone
 	d.group.Close()
 }
-func audioSHA256(ctx context.Context, path string) (string, error) {
+func FileSHA256(ctx context.Context, path string) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return "", err
