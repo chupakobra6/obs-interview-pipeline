@@ -229,7 +229,7 @@ func loadJobArgs(home, name string, args []string) (config.Config, policy.Option
 	path := flags.String("config", config.DefaultPath(home), "config path")
 	deleteSource := flags.Bool("delete-source", false, "delete source after successful validation")
 	audioMode := flags.String("audio-mode", policy.AudioPreserve, "audio mode: preserve or merge")
-	transcriptOnly := flags.Bool("transcript-only", false, "keep only a verified transcript and delete the source")
+	transcriptOnly := flags.Bool("transcript-only", false, "save the transcript and move the source to Trash after validation")
 	if err := flags.Parse(args); err != nil {
 		return config.Config{}, policy.Options{}, nil, err
 	}
@@ -360,10 +360,15 @@ func doctor(ctx context.Context, cfg config.Config, stdout io.Writer) error {
 		{name: "obs-interview-notifier", path: cfg.NotifierCommand},
 		{name: "obs-interview-prompt", path: cfg.PromptCommand},
 		{name: "swiftc", path: "/usr/bin/swiftc"},
+		{name: "trash", path: "/usr/bin/trash"},
 	}
 	for _, tool := range toolChecks {
 		info, err := os.Stat(tool.path)
-		checks = append(checks, check{Name: tool.name, OK: err == nil && !info.IsDir(), Detail: tool.path})
+		ok := err == nil && !info.IsDir()
+		if ok && tool.name == "trash" {
+			ok = info.Mode().Perm()&0o111 != 0
+		}
+		checks = append(checks, check{Name: tool.name, OK: ok, Detail: tool.path})
 	}
 	executable, buildCheckErr := os.Executable()
 	if buildCheckErr == nil {
@@ -502,7 +507,10 @@ func runQueue(ctx context.Context, cfg config.Config, stdout, stderr io.Writer) 
 			fmt.Fprintf(stdout, "%s completed %s -> %s (%d -> %d bytes)\n", time.Now().Format(time.RFC3339), job.Path, result.FinalDir, result.SourceBytes, result.OutputBytes)
 			message := "видео и расшифровка готовы"
 			if job.Options.TranscriptOnly {
-				message = "расшифровка проверена, запись удалена"
+				message = "расшифровка сохранена, запись в Корзине"
+				if result.ASR.ValidationStatus == "speech-coverage-unconfirmed" {
+					message = "расшифровка с непроверенными участками, запись в Корзине"
+				}
 			}
 			if notifyErr := notify(cfg, "Запись OBS обработана", filepath.Base(job.Path)+" – "+message, result.FinalDir); notifyErr != nil {
 				fmt.Fprintf(stderr, "%s notification failed: %v\n", time.Now().Format(time.RFC3339), notifyErr)

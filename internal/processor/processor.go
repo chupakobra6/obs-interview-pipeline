@@ -187,6 +187,7 @@ func (c FFmpegCompressor) videoBitrateKbps(source media.Probe, outputAudioTracks
 
 type ProbeFunc func(context.Context, string, string) (media.Probe, error)
 type RemoveFunc func(string) error
+type TrashFunc func(context.Context, string) error
 type AudioVerifyFunc func(context.Context, string, string, string, media.Probe, media.Probe, bool) (media.AudioVerification, error)
 
 type Pipeline struct {
@@ -195,6 +196,7 @@ type Pipeline struct {
 	Compressor  Compressor
 	Probe       ProbeFunc
 	Remove      RemoveFunc
+	Trash       TrashFunc
 	VerifyAudio AudioVerifyFunc
 }
 
@@ -253,6 +255,7 @@ func New(cfg config.Config) Pipeline {
 		Compressor:  FFmpegCompressor{Config: cfg},
 		Probe:       media.Inspect,
 		Remove:      os.Remove,
+		Trash:       moveToTrash,
 		VerifyAudio: media.VerifyAudio,
 	}
 }

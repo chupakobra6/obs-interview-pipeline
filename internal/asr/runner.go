@@ -25,6 +25,7 @@ const (
 	harvestValidationNoSpeech     = "no-speech"
 	harvestValidationCoverage     = "coverage-validated"
 	harvestValidationFullCoverage = "full-speech-coverage-validated"
+	HarvestValidationUnconfirmed  = "speech-coverage-unconfirmed"
 )
 
 type Result struct {
@@ -51,23 +52,30 @@ type Transcriber interface {
 	Transcribe(context.Context, string, string) (Result, error)
 }
 
-type FullCoverageTranscriber interface {
-	TranscribeFullCoverage(context.Context, string, string) (Result, error)
+type CoverageReportTranscriber interface {
+	TranscribeCoverageReport(context.Context, string, string) (Result, error)
 }
 
-func (r Result) FullCoverageDuration() (float64, error) {
+func (r Result) CoverageReportDuration() (float64, error) {
 	if r.ContractVersion != harvestContractVersion || r.ProfileID != harvestProfileID ||
-		r.ValidationStatus != harvestValidationFullCoverage || !r.SpeechDetected || strings.TrimSpace(r.Text) == "" {
-		return 0, fmt.Errorf("ASR did not prove full speech coverage")
+		(r.ValidationStatus != harvestValidationFullCoverage && r.ValidationStatus != HarvestValidationUnconfirmed) || !r.SpeechDetected || strings.TrimSpace(r.Text) == "" {
+		return 0, fmt.Errorf("ASR did not provide a valid speech coverage report")
 	}
 	var diagnostics struct {
-		Duration float64 `json:"source_audio_duration_seconds"`
+		Duration    float64 `json:"source_audio_duration_seconds"`
+		Unconfirmed bool    `json:"speech_coverage_unconfirmed"`
 	}
 	if err := json.Unmarshal(r.Diagnostics, &diagnostics); err != nil {
-		return 0, fmt.Errorf("decode full speech coverage diagnostics: %w", err)
+		return 0, fmt.Errorf("decode speech coverage report diagnostics: %w", err)
 	}
 	if diagnostics.Duration <= 0 || math.IsNaN(diagnostics.Duration) || math.IsInf(diagnostics.Duration, 0) {
-		return 0, fmt.Errorf("full speech coverage has no valid decoded duration")
+		return 0, fmt.Errorf("speech coverage report has no valid decoded duration")
+	}
+	if r.ValidationStatus == HarvestValidationUnconfirmed && !diagnostics.Unconfirmed {
+		return 0, fmt.Errorf("unconfirmed speech coverage lacks diagnostics evidence")
+	}
+	if r.ValidationStatus == harvestValidationFullCoverage && diagnostics.Unconfirmed {
+		return 0, fmt.Errorf("confirmed speech coverage conflicts with diagnostics")
 	}
 	return diagnostics.Duration, nil
 }
@@ -101,11 +109,11 @@ func (r Runner) Transcribe(ctx context.Context, inputPath, workDir string) (Resu
 	return r.transcribe(ctx, inputPath, workDir, false)
 }
 
-func (r Runner) TranscribeFullCoverage(ctx context.Context, inputPath, workDir string) (Result, error) {
+func (r Runner) TranscribeCoverageReport(ctx context.Context, inputPath, workDir string) (Result, error) {
 	return r.transcribe(ctx, inputPath, workDir, true)
 }
 
-func (r Runner) transcribe(ctx context.Context, inputPath, workDir string, requireFullCoverage bool) (Result, error) {
+func (r Runner) transcribe(ctx context.Context, inputPath, workDir string, coverageReport bool) (Result, error) {
 	if err := os.MkdirAll(workDir, 0o700); err != nil {
 		return Result{}, fmt.Errorf("create ASR work dir: %w", err)
 	}
@@ -115,8 +123,8 @@ func (r Runner) transcribe(ctx context.Context, inputPath, workDir string, requi
 	}
 	transcriptPath := filepath.Join(workDir, "telegram-harvest-transcript.txt")
 	args := transcribeArgs(inputPath, transcriptPath)
-	if requireFullCoverage {
-		args = append(args, "--require-full-speech-coverage")
+	if coverageReport {
+		args = append(args, "--report-full-speech-coverage")
 	}
 	command := exec.CommandContext(ctx, r.Config.TelegramHarvestCommand, args...)
 	command.Dir = r.Config.TelegramHarvestRoot
@@ -132,8 +140,8 @@ func (r Runner) transcribe(ctx context.Context, inputPath, workDir string, requi
 	if err := command.Run(); err != nil {
 		return Result{}, fmt.Errorf("telegram-harvest ASR: %w: %s", err, compact(stderr.Bytes()))
 	}
-	if requireFullCoverage {
-		return decodeHarvestResponseWithValidation(stdout.Bytes(), transcriptPath, []string{harvestValidationFullCoverage})
+	if coverageReport {
+		return decodeHarvestResponseWithValidation(stdout.Bytes(), transcriptPath, []string{harvestValidationFullCoverage, HarvestValidationUnconfirmed})
 	}
 	return decodeHarvestResponse(stdout.Bytes(), transcriptPath)
 }

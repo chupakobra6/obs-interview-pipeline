@@ -79,7 +79,7 @@ alert.alertStyle = .informational
 alert.messageText = "Обработать запись?"
 alert.informativeText = URL(fileURLWithPath: arguments.recording).lastPathComponent
 if !arguments.discardOnSkip {
-    alert.informativeText += "\n«Только расшифровка» удалит исходную запись после проверки. Видео не сохранится."
+    alert.informativeText += "\n«Только расшифровка» сохранит текст, возможно с пометками о непроверенных участках, а запись после сохранения переместит в Корзину."
 }
 alert.accessoryView = choices
 alert.addButton(withTitle: "Сжать и расшифровать")

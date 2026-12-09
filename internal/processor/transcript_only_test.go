@@ -16,7 +16,7 @@ import (
 
 type coverageTranscriberFunc func(context.Context, string, string) (asr.Result, error)
 
-func (fn coverageTranscriberFunc) TranscribeFullCoverage(ctx context.Context, input, work string) (asr.Result, error) {
+func (fn coverageTranscriberFunc) TranscribeCoverageReport(ctx context.Context, input, work string) (asr.Result, error) {
 	return fn(ctx, input, work)
 }
 
@@ -61,9 +61,12 @@ func TestTranscriptOnlyDeletionGate(t *testing.T) {
 		diagnostics string
 		errContains string
 	}{
-		{"tail-only-proof", "coverage-validated", `{"source_audio_duration_seconds":4}`, "did not prove full speech coverage"},
+		{"tail-only-proof", "coverage-validated", `{"source_audio_duration_seconds":4}`, "valid speech coverage report"},
+		{"unconfirmed-without-evidence", "speech-coverage-unconfirmed", `{"source_audio_duration_seconds":4}`, "lacks diagnostics evidence"},
+		{"contradictory-evidence", "full-speech-coverage-validated", `{"source_audio_duration_seconds":4,"speech_coverage_unconfirmed":true}`, "conflicts with diagnostics"},
 		{"short-decode", "full-speech-coverage-validated", `{"source_audio_duration_seconds":1}`, "verified mix"},
 		{"retry", "full-speech-coverage-validated", `{"source_audio_duration_seconds":4}`, ""},
+		{"unconfirmed-retry", "speech-coverage-unconfirmed", `{"source_audio_duration_seconds":4,"speech_coverage_unconfirmed":true}`, ""},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			source := filepath.Join(input, test.name+".mp4")
@@ -78,14 +81,18 @@ func TestTranscriptOnlyDeletionGate(t *testing.T) {
 				if filepath.Ext(mix) != ".flac" {
 					t.Fatalf("ASR did not receive the verified lossless mix: %s", mix)
 				}
+				transcript := "Проверка начала, середины и конца."
+				if test.status == "speech-coverage-unconfirmed" {
+					transcript += "\n[Есть непроверенные участки.]"
+				}
 				return asr.Result{
 					ContractVersion: 4, ProfileID: "adaptive-media-v2", ValidationStatus: test.status,
-					SpeechDetected: true, Text: "Проверка начала, середины и конца.", Diagnostics: []byte(test.diagnostics),
+					SpeechDetected: true, Text: transcript, Diagnostics: []byte(test.diagnostics),
 				}, nil
 			})
 			output := filepath.Join(cfg.OutputDir, test.name)
 			refuseDelete := errors.New("simulated source removal error")
-			pipeline.Remove = func(path string) error {
+			pipeline.Trash = func(_ context.Context, path string) error {
 				if path != source {
 					t.Fatalf("unexpected removal path: %s", path)
 				}
@@ -116,10 +123,14 @@ func TestTranscriptOnlyDeletionGate(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			if test.status == "speech-coverage-unconfirmed" && !strings.Contains(string(saved), "[Есть непроверенные участки.]") {
+				t.Fatalf("uncertainty annotation was not published: %s", saved)
+			}
 			if err := os.WriteFile(transcript, []byte("damaged"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			pipeline.Remove = os.Remove
+			trashPath := filepath.Join(input, test.name+"-trash.mp4")
+			pipeline.Trash = func(_ context.Context, path string) error { return os.Rename(path, trashPath) }
 			if _, err := pipeline.Process(ctx, source, options); err == nil || !strings.Contains(err.Error(), "differs from its verification") {
 				t.Fatalf("retry accepted a damaged transcript: %v", err)
 			}
@@ -155,6 +166,9 @@ func TestTranscriptOnlyDeletionGate(t *testing.T) {
 			}
 			if _, err := os.Stat(source); !os.IsNotExist(err) {
 				t.Fatalf("verified source not deleted: %v", err)
+			}
+			if _, err := os.Stat(trashPath); err != nil {
+				t.Fatalf("source was not moved to fake Trash: %v", err)
 			}
 			if _, err := pipeline.Process(ctx, source, options); err != nil || calls != 1 {
 				t.Fatalf("retry after source deletion not recognized: calls=%d err=%v", calls, err)

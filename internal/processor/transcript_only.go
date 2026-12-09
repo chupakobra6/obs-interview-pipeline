@@ -43,9 +43,9 @@ func (p Pipeline) processTranscriptOnly(ctx context.Context, input, finalDir str
 		return Result{}, fmt.Errorf("inspect existing result: %w", err)
 	}
 
-	transcriber, ok := p.Transcriber.(asr.FullCoverageTranscriber)
+	transcriber, ok := p.Transcriber.(asr.CoverageReportTranscriber)
 	if !ok {
-		return Result{}, fmt.Errorf("ASR does not support full speech coverage; source kept")
+		return Result{}, fmt.Errorf("ASR does not support speech coverage reports; source kept")
 	}
 	identity, err := media.InspectFileIdentity(input)
 	if err != nil {
@@ -91,7 +91,7 @@ func (p Pipeline) processTranscriptOnly(ctx context.Context, input, finalDir str
 	if err != nil {
 		return Result{}, err
 	}
-	asrResult, err := transcribeWithTimeout(ctx, transcriber.TranscribeFullCoverage, mix, work, mixDuration)
+	asrResult, err := transcribeWithTimeout(ctx, transcriber.TranscribeCoverageReport, mix, work, mixDuration)
 	if err != nil {
 		return Result{}, err
 	}
@@ -173,7 +173,7 @@ func (p Pipeline) prepareTranscriptionMix(ctx context.Context, input, mix string
 }
 
 func validateTranscribedDuration(result asr.Result, mixDuration float64) error {
-	duration, err := result.FullCoverageDuration()
+	duration, err := result.CoverageReportDuration()
 	if err != nil {
 		return err
 	}
@@ -183,8 +183,7 @@ func validateTranscribedDuration(result asr.Result, mixDuration float64) error {
 	return nil
 }
 
-// Only this path can delete a transcript-only source, on first publication
-// and on restart. Reopen the exact saved proof and transcript before removal.
+// Reopen the exact saved proof and transcript before moving the source to Trash.
 func (p Pipeline) finishTranscriptOnly(ctx context.Context, input, finalDir string, options policy.Options, expectedSource *media.FileIdentity) (Result, error) {
 	manifestPath := filepath.Join(finalDir, "manifest.json")
 	manifestBytes, err := os.ReadFile(manifestPath)
@@ -239,8 +238,19 @@ func (p Pipeline) finishTranscriptOnly(ctx context.Context, input, finalDir stri
 		if err := ctx.Err(); err != nil {
 			return Result{}, err
 		}
-		if err := removeSourceIfUnchanged(input, saved.SourceIdentity, p.Remove); err != nil {
-			return Result{}, fmt.Errorf("verified transcript published but source deletion failed: %w", err)
+		if p.Trash == nil {
+			return Result{}, fmt.Errorf("trash action unavailable; source kept")
+		}
+		if err := validateSourceIdentity(input, saved.SourceIdentity); err != nil {
+			return Result{}, fmt.Errorf("refuse to move source to Trash: %w", err)
+		}
+		if err := p.Trash(ctx, input); err != nil {
+			return Result{}, fmt.Errorf("transcript published but moving source to Trash failed: %w", err)
+		}
+		if _, err := os.Lstat(input); err == nil {
+			return Result{}, fmt.Errorf("source still present after Trash action")
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return Result{}, fmt.Errorf("inspect source after Trash action: %w", err)
 		}
 	}
 	return Result{
@@ -248,6 +258,14 @@ func (p Pipeline) finishTranscriptOnly(ctx context.Context, input, finalDir stri
 		SourceBytes: saved.SourceIdentity.SizeBytes, OutputBytes: int64(len(payload)), ASR: saved.ASR,
 		AudioVerification: saved.AudioVerification, Options: options, CompletedAt: saved.CompletedAt,
 	}, nil
+}
+
+func moveToTrash(ctx context.Context, path string) error {
+	output, err := process.CombinedOutput(exec.CommandContext(ctx, "/usr/bin/trash", "--stopOnError", path))
+	if err != nil {
+		return fmt.Errorf("macOS Trash: %w: %s", err, compact(output))
+	}
+	return nil
 }
 
 func readVerifiedTranscript(path, digest string) ([]byte, error) {
