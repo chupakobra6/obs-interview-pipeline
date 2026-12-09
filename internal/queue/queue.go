@@ -23,10 +23,16 @@ type Job struct {
 	Path       string              `json:"path"`
 	Options    policy.Options      `json:"options"`
 	Source     *media.FileIdentity `json:"source_identity,omitempty"`
+	SobesTech  *SobesTechChoice    `json:"sobestech,omitempty"`
 	EnqueuedAt time.Time           `json:"enqueued_at"`
 	FinishedAt time.Time           `json:"finished_at,omitempty"`
 	Error      string              `json:"error,omitempty"`
 	Output     *Output             `json:"output,omitempty"`
+}
+
+type SobesTechChoice struct {
+	ReceiptID      string `json:"receipt_id"`
+	DeleteOriginal bool   `json:"delete_original"`
 }
 
 type Output struct {
@@ -77,6 +83,48 @@ func Enqueue(cfg config.Config, inputPath string, options policy.Options) (Job, 
 	return job, nil
 }
 
+// EnqueueSobesTech gives the imported recording one queue ID even if the
+// prompt is accidentally accepted twice or the enqueue response is lost.
+func EnqueueSobesTech(cfg config.Config, path string, options policy.Options, choice SobesTechChoice, source media.FileIdentity) (Job, error) {
+	if err := options.Validate(); err != nil {
+		return Job{}, err
+	}
+	if options.TranscriptOnly || !options.DeleteSource {
+		return Job{}, fmt.Errorf("invalid SobesTech processing options")
+	}
+	job := Job{ID: "sobestech-" + choice.ReceiptID, Path: path, Options: options, Source: &source, SobesTech: &choice, EnqueuedAt: time.Now()}
+	if previous, err := existingSobesTechJob(cfg, job); !errors.Is(err, os.ErrNotExist) {
+		return previous, err
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		return Job{}, fmt.Errorf("inspect SobesTech staging copy: %w", err)
+	}
+	identity, err := media.IdentifyFile(info)
+	if err != nil || identity != source {
+		return Job{}, fmt.Errorf("SobesTech staging copy changed after import")
+	}
+	if err := publishQueuedJob(cfg, job); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return existingSobesTechJob(cfg, job)
+		}
+		return Job{}, err
+	}
+	return job, nil
+}
+
+func existingSobesTechJob(cfg config.Config, job Job) (Job, error) {
+	previous, err := Lookup(cfg, job.ID)
+	if err != nil {
+		return Job{}, err
+	}
+	if previous.SobesTech == nil || *previous.SobesTech != *job.SobesTech || previous.Path != job.Path ||
+		previous.Options != job.Options || previous.Source == nil || *previous.Source != *job.Source {
+		return Job{}, fmt.Errorf("SobesTech receipt already has a different processing decision")
+	}
+	return previous.Job, nil
+}
+
 func publishQueuedJob(cfg config.Config, job Job) error {
 	if err := os.MkdirAll(cfg.QueueDir(), 0o700); err != nil {
 		return fmt.Errorf("create queue directory: %w", err)
@@ -120,8 +168,8 @@ func Read(path string) (Job, error) {
 	if err := job.Options.Validate(); err != nil {
 		return Job{}, fmt.Errorf("job options: %w", err)
 	}
-	if job.Options.TranscriptOnly && job.Source == nil {
-		return Job{}, fmt.Errorf("transcript-only job has no source identity")
+	if (job.Options.TranscriptOnly || job.SobesTech != nil) && job.Source == nil {
+		return Job{}, fmt.Errorf("job has no required source identity")
 	}
 	return job, nil
 }
@@ -214,6 +262,16 @@ func Finish(cfg config.Config, queuePath string, job Job, runErr error) error {
 	defer os.Remove(tempPath)
 	if err := os.Rename(tempPath, destination); err != nil {
 		return fmt.Errorf("publish job result: %w", err)
+	}
+	if job.SobesTech != nil {
+		dir, err := os.Open(destinationDir)
+		if err != nil {
+			return fmt.Errorf("open SobesTech job result directory: %w", err)
+		}
+		defer dir.Close()
+		if err := dir.Sync(); err != nil {
+			return fmt.Errorf("sync SobesTech job result directory: %w", err)
+		}
 	}
 	if err := os.Remove(queuePath); err != nil {
 		return fmt.Errorf("remove queued job: %w", err)

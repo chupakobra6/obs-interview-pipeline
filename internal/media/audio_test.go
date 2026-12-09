@@ -215,7 +215,7 @@ func TestVerifyAudioRejectsMatchingEarlyDecoderEOF(t *testing.T) {
 	source := filepath.Join(t.TempDir(), "full.m4a")
 	audioCommand(t, ffmpeg, "-f", "lavfi", "-i", "sine=frequency=443:sample_rate=48000:duration=2", "-c:a", "aac", "-b:a", "160k", source)
 	probe := audioProbe(t, ffprobe, source)
-	if _, known := probe.Audios()[0].AudioEndSeconds(); !known {
+	if _, known := probe.Audios()[0].EndSeconds(); !known {
 		t.Fatal("MP4 fixture must declare its stream end")
 	}
 	t.Setenv("AUDIO_TEST_FFMPEG", ffmpeg)

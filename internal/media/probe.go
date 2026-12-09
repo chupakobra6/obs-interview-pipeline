@@ -169,9 +169,9 @@ func ValidateCompressed(source, output Probe, width, height, fps, audioBitrateKb
 	return nil
 }
 
-// AudioEndSeconds uses stream metadata only. Formats such as MKV can omit
+// EndSeconds uses stream metadata only. Formats such as MKV can omit
 // duration, in which case the full PCM comparison remains the required gate.
-func (s Stream) AudioEndSeconds() (float64, bool) {
+func (s Stream) EndSeconds() (float64, bool) {
 	duration, durationErr := strconv.ParseFloat(s.Duration, 64)
 	start, startErr := strconv.ParseFloat(s.StartTime, 64)
 	if durationErr != nil || startErr != nil || duration < 0 || math.IsNaN(duration) || math.IsInf(duration, 0) || math.IsNaN(start) || math.IsInf(start, 0) {
@@ -186,14 +186,14 @@ func validateAudioStreamEnds(source, output []Stream, merge bool) error {
 	if merge {
 		longestEnd := 0.0
 		for _, audio := range source {
-			end, known := audio.AudioEndSeconds()
+			end, known := audio.EndSeconds()
 			if !known {
 				return nil
 			}
 			// The merge filter's first_pts=0 trims negative PTS and pads positive PTS.
 			longestEnd = math.Max(longestEnd, end)
 		}
-		if end, known := output[0].AudioEndSeconds(); known && math.Abs(end-longestEnd) > tolerance+1e-9 {
+		if end, known := output[0].EndSeconds(); known && math.Abs(end-longestEnd) > tolerance+1e-9 {
 			return fmt.Errorf("compressed merged audio stream end %.3fs differs from longest source audio end %.3fs (150ms tolerance)", end, longestEnd)
 		}
 		return nil
@@ -202,8 +202,8 @@ func validateAudioStreamEnds(source, output []Stream, merge bool) error {
 		return fmt.Errorf("cannot map %d source audio streams to %d compressed audio streams", len(source), len(output))
 	}
 	for index, audio := range source {
-		sourceEnd, sourceKnown := audio.AudioEndSeconds()
-		outputEnd, outputKnown := output[index].AudioEndSeconds()
+		sourceEnd, sourceKnown := audio.EndSeconds()
+		outputEnd, outputKnown := output[index].EndSeconds()
 		if sourceKnown && outputKnown && math.Abs(outputEnd-sourceEnd) > tolerance+1e-9 {
 			return fmt.Errorf("compressed audio stream %d end %.3fs differs from source end %.3fs (150ms tolerance)", index, outputEnd, sourceEnd)
 		}

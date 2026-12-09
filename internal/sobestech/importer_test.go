@@ -29,7 +29,7 @@ func TestImporterPromptsForCompletedRecordingExactlyOnce(t *testing.T) {
 	}
 	importer.Now = func() time.Time { return time.Now().Add(time.Minute) }
 	var prompts []string
-	importer.Prompt = func(path string) error {
+	importer.Prompt = func(path, _ string) error {
 		prompts = append(prompts, path)
 		return nil
 	}
@@ -307,7 +307,7 @@ func TestImporterAdoptsPublishedMergeWithVerifiedSourceAndOutput(t *testing.T) {
 				}
 				return outputProbe, nil
 			}
-			importer.Prompt = func(string) error {
+			importer.Prompt = func(string, string) error {
 				t.Fatal("existing published output opened a processing prompt")
 				return nil
 			}
@@ -419,7 +419,7 @@ func TestImporterReconcilesSuccessfulManualRetry(t *testing.T) {
 	importer := New(cfg)
 	importer.Probe = func(context.Context, string, string) (media.Probe, error) { return sourceTestProbe(), nil }
 	importer.Now = func() time.Time { return time.Now().Add(time.Minute) }
-	importer.Prompt = func(string) error { return nil }
+	importer.Prompt = func(string, string) error { return nil }
 	if _, err := importer.Import(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -479,7 +479,7 @@ func TestImporterRetriesRepairedVideoAndAdvancesIndependentRecording(t *testing.
 		}
 		return sourceTestProbe(), nil
 	}
-	importer.Prompt = func(string) error { promptCalls++; return nil }
+	importer.Prompt = func(string, string) error { promptCalls++; return nil }
 	for _, advance := range []time.Duration{0, 30 * time.Second, 60 * time.Second} {
 		now = now.Add(advance)
 		if report, err := importer.Import(t.Context()); err == nil || report.Errors != 1 {
@@ -531,7 +531,7 @@ func TestImporterLimitsTemporaryToolRetriesAndRecoversOnTime(t *testing.T) {
 		}
 		return sourceTestProbe(), nil
 	}
-	importer.Prompt = func(string) error { promptCalls++; return nil }
+	importer.Prompt = func(string, string) error { promptCalls++; return nil }
 	for _, advance := range []time.Duration{0, 30 * time.Second, 60 * time.Second} {
 		now = now.Add(advance)
 		if _, err := importer.Import(t.Context()); err == nil {
@@ -570,7 +570,7 @@ func TestImporterRetriesWhenProbeExecutableAppears(t *testing.T) {
 		}
 		return sourceTestProbe(), nil
 	}
-	importer.Prompt = func(string) error { return nil }
+	importer.Prompt = func(string, string) error { return nil }
 	if _, err := importer.Import(t.Context()); err == nil {
 		t.Fatal("missing probe must fail")
 	}
@@ -593,7 +593,7 @@ func TestImporterPromptFailureKeepsBackoffAfterStagingAndRecovers(t *testing.T) 
 		probeCalls++
 		return sourceTestProbe(), nil
 	}
-	importer.Prompt = func(string) error {
+	importer.Prompt = func(string, string) error {
 		promptCalls++
 		if promptCalls <= 3 {
 			return errors.New("LaunchServices temporarily unavailable")
@@ -626,7 +626,7 @@ func TestImporterPreservesUserDecisionAcrossConfigChanges(t *testing.T) {
 			source, manifest := writeCompletedRecording(t, cfg, "Interview_2026-09-07_14-00-00.001", "completed")
 			importer := New(cfg)
 			importer.Probe = func(context.Context, string, string) (media.Probe, error) { return sourceTestProbe(), nil }
-			importer.Prompt = func(string) error { return nil }
+			importer.Prompt = func(string, string) error { return nil }
 			if _, err := importer.Import(t.Context()); err != nil {
 				t.Fatal(err)
 			}
@@ -664,7 +664,7 @@ func TestImporterPreservesUserDecisionAcrossConfigChanges(t *testing.T) {
 				t.Fatal("existing user decision triggered a technical recheck")
 				return media.Probe{}, nil
 			}
-			restarted.Prompt = func(string) error { t.Fatal("duplicate user prompt"); return nil }
+			restarted.Prompt = func(string, string) error { t.Fatal("duplicate user prompt"); return nil }
 			for range 3 {
 				report, err := restarted.Import(t.Context())
 				if err != nil || report.Prompted != 0 || report.Skipped != 1 {

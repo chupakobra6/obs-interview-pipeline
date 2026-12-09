@@ -108,6 +108,22 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 		printJSON(stdout, job)
 		return 0
+	case "enqueue-sobestech":
+		cfg, options, rest, err := loadJobArgs(home, "enqueue-sobestech", args[1:])
+		if err != nil || len(rest) != 2 {
+			if err == nil {
+				err = fmt.Errorf("enqueue-sobestech requires an import receipt and staging path")
+			}
+			fmt.Fprintln(stderr, err)
+			return 2
+		}
+		job, err := sobestech.Enqueue(cfg, rest[0], rest[1], options)
+		if err != nil {
+			fmt.Fprintf(stderr, "enqueue SobesTech: %v\n", err)
+			return 1
+		}
+		printJSON(stdout, job)
+		return 0
 	case "status":
 		cfg, rest, err := loadConfigArgs(home, "status", args[1:])
 		if err != nil || len(rest) != 1 {
@@ -137,8 +153,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 			return 2
 		}
 		importer := sobestech.New(cfg)
-		importer.Prompt = func(recording string) error {
-			return launchPrompt(cfg, cfgPath, recording, true)
+		importer.Prompt = func(recording, receiptID string) error {
+			return launchPrompt(cfg, cfgPath, recording, receiptID)
 		}
 		report, err := importer.Import(ctx)
 		if report.Prompted > 0 || report.Errors > 0 || len(report.Items) > 0 {
@@ -161,7 +177,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, err)
 			return 2
 		}
-		if err := launchPrompt(cfg, cfgPath, rest[0], false); err != nil {
+		if err := launchPrompt(cfg, cfgPath, rest[0], ""); err != nil {
 			fmt.Fprintf(stderr, "prompt: %v\n", err)
 			return 1
 		}
@@ -544,7 +560,7 @@ func applicationPath(command string) string {
 	return filepath.Dir(filepath.Dir(filepath.Dir(command)))
 }
 
-func launchPrompt(cfg config.Config, cfgPath, recording string, discardOnSkip bool) error {
+func launchPrompt(cfg config.Config, cfgPath, recording, receiptID string) error {
 	absRecording, err := filepath.Abs(recording)
 	if err != nil {
 		return fmt.Errorf("resolve recording path: %w", err)
@@ -557,21 +573,24 @@ func launchPrompt(cfg config.Config, cfgPath, recording string, discardOnSkip bo
 		return fmt.Errorf("recording must be a non-empty regular file")
 	}
 	installedProcessor := installedWorkerPath(cfg)
-	args := append([]string{"-n", applicationPath(cfg.PromptCommand), "--args"}, promptArgs(installedProcessor, cfgPath, absRecording, cfg.DeleteSourceOnSuccess, discardOnSkip)...)
+	args := append([]string{"-n", applicationPath(cfg.PromptCommand), "--args"}, promptArgs(installedProcessor, cfgPath, absRecording, cfg.DeleteSourceOnSuccess, receiptID)...)
 	if output, err := exec.Command("/usr/bin/open", args...).CombinedOutput(); err != nil {
 		return fmt.Errorf("launch prompt app: %w: %s", err, oneLineDetail(string(output)))
 	}
 	return nil
 }
 
-func promptArgs(processorPath, cfgPath, recordingPath string, deleteSourceDefault, discardOnSkip bool) []string {
-	return []string{
+func promptArgs(processorPath, cfgPath, recordingPath string, deleteSourceDefault bool, receiptID string) []string {
+	args := []string{
 		"--processor", processorPath,
 		"--config", cfgPath,
 		"--recording", recordingPath,
 		"--delete-source-default", strconv.FormatBool(deleteSourceDefault),
-		"--discard-on-skip", strconv.FormatBool(discardOnSkip),
 	}
+	if receiptID != "" {
+		args = append(args, "--sobestech-receipt", receiptID)
+	}
+	return args
 }
 
 func installNotifier(cfg config.Config) error {

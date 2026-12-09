@@ -35,7 +35,7 @@ const (
 var recordingTimestampPattern = regexp.MustCompile(`_([0-9]{4}-[0-9]{2}-[0-9]{2})_([0-9]{2}-[0-9]{2}-[0-9]{2})\.[0-9]+$`)
 
 type ProbeFunc func(context.Context, string, string) (media.Probe, error)
-type PromptFunc func(string) error
+type PromptFunc func(stagingPath, receiptID string) error
 
 type Importer struct {
 	Config config.Config
@@ -72,22 +72,25 @@ type sourceManifest struct {
 }
 
 type receipt struct {
-	Version              int       `json:"version"`
-	SourceID             string    `json:"source_id"`
-	SourcePath           string    `json:"source_path"`
-	ManifestPath         string    `json:"manifest_path"`
-	SourceSizeBytes      int64     `json:"source_size_bytes"`
-	SourceModifiedAtNano int64     `json:"source_modified_at_unix_nano"`
-	StagingPath          string    `json:"staging_path"`
-	SourceSHA256         string    `json:"source_sha256,omitempty"`
-	JobID                string    `json:"job_id,omitempty"`
-	Status               string    `json:"status"`
-	UpdatedAt            time.Time `json:"updated_at"`
-	Error                string    `json:"error,omitempty"`
-	Attempts             int       `json:"attempts,omitempty"`
-	NextAttemptAt        time.Time `json:"next_attempt_at,omitempty"`
-	DependencyKey        string    `json:"dependency_key,omitempty"`
-	RetryCondition       string    `json:"retry_condition,omitempty"`
+	Version              int                 `json:"version"`
+	SourceID             string              `json:"source_id"`
+	SourcePath           string              `json:"source_path"`
+	ManifestPath         string              `json:"manifest_path"`
+	SourceSizeBytes      int64               `json:"source_size_bytes"`
+	SourceModifiedAtNano int64               `json:"source_modified_at_unix_nano"`
+	StagingPath          string              `json:"staging_path"`
+	SourceSHA256         string              `json:"source_sha256,omitempty"`
+	ManifestSHA256       string              `json:"manifest_sha256,omitempty"`
+	SourceIdentity       *media.FileIdentity `json:"source_identity,omitempty"`
+	StagingIdentity      *media.FileIdentity `json:"staging_identity,omitempty"`
+	JobID                string              `json:"job_id,omitempty"`
+	Status               string              `json:"status"`
+	UpdatedAt            time.Time           `json:"updated_at"`
+	Error                string              `json:"error,omitempty"`
+	Attempts             int                 `json:"attempts,omitempty"`
+	NextAttemptAt        time.Time           `json:"next_attempt_at,omitempty"`
+	DependencyKey        string              `json:"dependency_key,omitempty"`
+	RetryCondition       string              `json:"retry_condition,omitempty"`
 }
 
 // An unavailable tool can recover without changing the recording files.
@@ -219,6 +222,12 @@ func (i Importer) Import(ctx context.Context) (Report, error) {
 
 func (i Importer) importManifest(ctx context.Context, manifestPath string) (Item, string, error) {
 	item := Item{SourcePath: strings.TrimSuffix(manifestPath, filepath.Ext(manifestPath)) + ".mp4"}
+	cleanup, hasCleanup := readReceipt(i.cleanupReceiptPath(manifestPath))
+	if hasCleanup && cleanup.Status == "cleanup-verified" && cleanup.ManifestPath == manifestPath && cleanup.SourcePath == item.SourcePath {
+		if err := i.restoreInterruptedCleanup(cleanup); err != nil {
+			return item, "", err
+		}
+	}
 	payload, err := os.ReadFile(manifestPath)
 	if err != nil {
 		return item, "", fmt.Errorf("read completion manifest: %w", err)
@@ -245,8 +254,13 @@ func (i Importer) importManifest(ctx context.Context, manifestPath string) (Item
 	if filepath.Clean(manifest.Path) != expectedVideo {
 		return item, "", fmt.Errorf("manifest video path %q differs from sibling MP4 %q", manifest.Path, expectedVideo)
 	}
-	videoInfo, err := os.Stat(expectedVideo)
+	manifestHash := fmt.Sprintf("%x", sha256.Sum256(payload))
+	videoInfo, err := os.Lstat(expectedVideo)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) && hasCleanup && cleanup.SourcePath == expectedVideo &&
+			cleanup.ManifestPath == manifestPath && cleanup.ManifestSHA256 == manifestHash && cleanup.Status == "cleanup-verified" {
+			return item, "skipped", nil
+		}
 		return item, "", fmt.Errorf("inspect completed SobesTech video: %w", err)
 	}
 	manifestInfo, err := os.Stat(manifestPath)
@@ -278,8 +292,22 @@ func (i Importer) importManifest(ctx context.Context, manifestPath string) (Item
 	if saved, ok := readReceipt(receiptPath); ok {
 		item.JobID = saved.JobID
 		item.Status = saved.Status
-		if saved.Status == "prompted" || saved.Status == "queued" || saved.Status == "done" || saved.Status == "failed" {
-			if job, status, found := findJob(i.Config, stagingPath); found && (saved.JobID != job.ID || saved.Status != status || saved.Error != job.Error) {
+		if saved.Status == "staged" || saved.Status == "prompted" || saved.Status == "queued" || saved.Status == "done" || saved.Status == "failed" {
+			var job jobqueue.Job
+			var status string
+			var found bool
+			if saved.SourceIdentity != nil {
+				tagged, lookupErr := jobqueue.Lookup(i.Config, "sobestech-"+receiptID(receiptPath))
+				if lookupErr == nil {
+					job, status, found = tagged.Job, tagged.Status, true
+				} else if !errors.Is(lookupErr, os.ErrNotExist) {
+					return item, "", lookupErr
+				}
+			}
+			if !found && saved.Status != "staged" {
+				job, status, found = findJob(i.Config, stagingPath)
+			}
+			if found && (saved.JobID != job.ID || saved.Status != status || saved.Error != job.Error) {
 				saved.JobID = job.ID
 				saved.Status = status
 				saved.Error = job.Error
@@ -289,6 +317,21 @@ func (i Importer) importManifest(ctx context.Context, manifestPath string) (Item
 				}
 				item.JobID = job.ID
 				item.Status = status
+			}
+			if found && status == "done" && job.SobesTech != nil && job.SobesTech.DeleteOriginal &&
+				job.SobesTech.ReceiptID == receiptID(receiptPath) && saved.SourceIdentity != nil && saved.StagingIdentity != nil {
+				ready, err := i.cleanupReady(job)
+				if err != nil {
+					return item, "", err
+				}
+				if !ready {
+					return item, "skipped", nil
+				}
+				if err := i.cleanupOriginal(ctx, saved, job, manifestHash); err != nil {
+					return item, "", err
+				}
+				item.Status = "original-removed"
+				return item, "tracked", nil
 			}
 		}
 		switch item.Status {
@@ -352,13 +395,24 @@ func (i Importer) importManifest(ctx context.Context, manifestPath string) (Item
 	}
 	saved := newReceipt(manifest, manifestPath, expectedVideo, videoInfo, stagingPath, "staged", i.Now())
 	saved.SourceSHA256 = sourceHash
+	saved.ManifestSHA256 = manifestHash
+	sourceIdentity, err := media.IdentifyFile(videoInfo)
+	if err != nil {
+		return item, "", err
+	}
+	stagingIdentity, err := media.InspectFileIdentity(stagingPath)
+	if err != nil {
+		return item, "", err
+	}
+	saved.SourceIdentity = &sourceIdentity
+	saved.StagingIdentity = &stagingIdentity
 	if err := writeJSONAtomic(receiptPath, saved); err != nil {
 		return item, "", err
 	}
 	if i.Prompt == nil {
 		return item, "", retryOnTimerError{fmt.Errorf("SobesTech prompt launcher is not configured")}
 	}
-	if err := i.Prompt(stagingPath); err != nil {
+	if err := i.Prompt(stagingPath, receiptID(receiptPath)); err != nil {
 		return item, "", retryOnTimerError{fmt.Errorf("open SobesTech processing prompt: %w", err)}
 	}
 	saved.Status = "prompted"
@@ -400,7 +454,7 @@ func (i Importer) retryDependencies(manifestPath string) string {
 	h := sha256.New()
 	videoPath := strings.TrimSuffix(manifestPath, filepath.Ext(manifestPath)) + ".mp4"
 	paths := []string{manifestPath, videoPath}
-	for _, command := range []string{i.Config.FFprobeCommand, i.Config.PromptCommand} {
+	for _, command := range []string{i.Config.FFprobeCommand, i.Config.PromptCommand, i.Config.FFmpegCommand} {
 		resolved, err := exec.LookPath(command)
 		fmt.Fprintf(h, "%q:%q:%v\n", command, resolved, err)
 		if err == nil {
@@ -610,8 +664,8 @@ func ensureStagingCopy(sourcePath, stagingPath string, expected os.FileInfo) (st
 	if closeErr != nil {
 		return "", fmt.Errorf("close SobesTech staging file: %w", closeErr)
 	}
-	current, err := os.Stat(sourcePath)
-	if err != nil || current.Size() != expected.Size() || !current.ModTime().Equal(expected.ModTime()) || copied != expected.Size() {
+	current, err := os.Lstat(sourcePath)
+	if err != nil || !os.SameFile(current, expected) || current.Size() != expected.Size() || !current.ModTime().Equal(expected.ModTime()) || copied != expected.Size() {
 		return "", fmt.Errorf("SobesTech video changed during import")
 	}
 	if err := os.Rename(tempPath, stagingPath); err != nil {
@@ -689,6 +743,14 @@ func writeJSONAtomic(path string, value any) error {
 	}
 	if err := os.Rename(tempPath, path); err != nil {
 		return fmt.Errorf("publish SobesTech receipt: %w", err)
+	}
+	dir, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return fmt.Errorf("open SobesTech receipt directory: %w", err)
+	}
+	defer dir.Close()
+	if err := dir.Sync(); err != nil {
+		return fmt.Errorf("sync SobesTech receipt directory: %w", err)
 	}
 	return nil
 }

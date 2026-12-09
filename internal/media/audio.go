@@ -266,7 +266,7 @@ func verifyAudio(ctx context.Context, ffmpeg, input, output string, source, outp
 }
 
 func validateDecodedAudioEnd(name string, stream Stream, frames int64) error {
-	if end, known := stream.AudioEndSeconds(); known {
+	if end, known := stream.EndSeconds(); known {
 		expected := math.Max(0, end)
 		decoded := float64(frames) / audioRate
 		if math.Abs(decoded-expected) > float64(audioDurationToleranceFrames)/audioRate+1.0/audioRate {
@@ -615,13 +615,17 @@ func FileSHA256(ctx context.Context, path string) (string, error) {
 		return "", err
 	}
 	defer f.Close()
+	return ReaderSHA256(ctx, f)
+}
+
+func ReaderSHA256(ctx context.Context, r io.Reader) (string, error) {
 	h := sha256.New()
 	buf := make([]byte, 128*1024)
 	for {
-		if err = ctx.Err(); err != nil {
+		if err := ctx.Err(); err != nil {
 			return "", err
 		}
-		n, readErr := f.Read(buf)
+		n, readErr := r.Read(buf)
 		if n > 0 {
 			_, _ = h.Write(buf[:n])
 		}

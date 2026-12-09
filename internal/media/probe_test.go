@@ -63,7 +63,7 @@ func TestValidateSizeLimit(t *testing.T) {
 	}
 }
 
-func TestAudioEndSecondsOptionalMetadata(t *testing.T) {
+func TestEndSecondsOptionalMetadata(t *testing.T) {
 	for _, test := range []struct {
 		name, start, duration string
 		end                   float64
@@ -81,7 +81,7 @@ func TestAudioEndSecondsOptionalMetadata(t *testing.T) {
 		{"negative-duration", "0", "-10", 0, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			end, known := (Stream{StartTime: test.start, Duration: test.duration}).AudioEndSeconds()
+			end, known := (Stream{StartTime: test.start, Duration: test.duration}).EndSeconds()
 			if known != test.known || (known && end != test.end) {
 				t.Fatalf("end=%v known=%v; want %v %v", end, known, test.end, test.known)
 			}
@@ -164,8 +164,8 @@ func TestInspectRejectsShortAudioWithFullVideoDuration(t *testing.T) {
 	if source.DurationSeconds() != output.DurationSeconds() {
 		t.Fatalf("fixture needs matching full-video duration: %s vs %s", source.Format.Duration, output.Format.Duration)
 	}
-	sourceEnd, sourceKnown := source.Audios()[0].AudioEndSeconds()
-	outputEnd, outputKnown := output.Audios()[0].AudioEndSeconds()
+	sourceEnd, sourceKnown := source.Audios()[0].EndSeconds()
+	outputEnd, outputKnown := output.Audios()[0].EndSeconds()
 	if !sourceKnown || !outputKnown || sourceEnd < 1.9 || outputEnd > 0.5 {
 		t.Fatalf("stream metadata missing or incorrect: source=%+v output=%+v", source.Audios(), output.Audios())
 	}

@@ -6,14 +6,14 @@ struct PromptArguments {
     let config: String
     let recording: String
     let deleteSourceDefault: Bool
-    let discardOnSkip: Bool
+    let sobesTechReceipt: String?
 
     static func parse(_ values: [String]) -> PromptArguments? {
         var parsed: [String: String] = [:]
         var index = 0
         while index < values.count {
             let key = values[index]
-            guard ["--processor", "--config", "--recording", "--delete-source-default", "--discard-on-skip"].contains(key), index + 1 < values.count else {
+            guard ["--processor", "--config", "--recording", "--delete-source-default", "--sobestech-receipt"].contains(key), index + 1 < values.count else {
                 return nil
             }
             parsed[key] = values[index + 1]
@@ -24,9 +24,7 @@ struct PromptArguments {
             let config = parsed["--config"], FileManager.default.fileExists(atPath: config),
             let recording = parsed["--recording"], FileManager.default.fileExists(atPath: recording),
             let deleteValue = parsed["--delete-source-default"],
-            let deleteSourceDefault = Bool(deleteValue),
-            let discardValue = parsed["--discard-on-skip"],
-            let discardOnSkip = Bool(discardValue)
+            let deleteSourceDefault = Bool(deleteValue)
         else {
             return nil
         }
@@ -35,7 +33,7 @@ struct PromptArguments {
             config: config,
             recording: recording,
             deleteSourceDefault: deleteSourceDefault,
-            discardOnSkip: discardOnSkip
+            sobesTechReceipt: parsed["--sobestech-receipt"]
         )
     }
 }
@@ -55,7 +53,7 @@ func showError(_ message: String) {
 }
 
 guard let arguments = PromptArguments.parse(Array(CommandLine.arguments.dropFirst())) else {
-    fail("usage: obs-interview-prompt --processor PATH --config PATH --recording PATH --delete-source-default true|false --discard-on-skip true|false")
+    fail("usage: obs-interview-prompt --processor PATH --config PATH --recording PATH --delete-source-default true|false [--sobestech-receipt ID]")
 }
 
 let application = NSApplication.shared
@@ -63,8 +61,11 @@ application.setActivationPolicy(.accessory)
 application.finishLaunching()
 application.activate(ignoringOtherApps: true)
 
-let deleteSource = NSButton(checkboxWithTitle: "Удалить исходник после успешной проверки", target: nil, action: nil)
-deleteSource.state = arguments.deleteSourceDefault ? .on : .off
+let isSobesTech = arguments.sobesTechReceipt != nil
+let deleteSource = NSButton(checkboxWithTitle: isSobesTech
+    ? "Удалить оригинал в СобесТех после проверки результата"
+    : "Удалить исходник после успешной проверки", target: nil, action: nil)
+deleteSource.state = isSobesTech || arguments.deleteSourceDefault ? .on : .off
 let mergeAudio = NSButton(checkboxWithTitle: "Свести аудиодорожки в одну", target: nil, action: nil)
 mergeAudio.state = .off
 
@@ -78,21 +79,21 @@ let alert = NSAlert()
 alert.alertStyle = .informational
 alert.messageText = "Обработать запись?"
 alert.informativeText = URL(fileURLWithPath: arguments.recording).lastPathComponent
-if !arguments.discardOnSkip {
+if !isSobesTech {
     alert.informativeText += "\n«Только расшифровка» сохранит текст, возможно с пометками о непроверенных участках, а запись после сохранения переместит в Корзину."
 }
 alert.accessoryView = choices
 alert.addButton(withTitle: "Сжать и расшифровать")
 let skip = alert.addButton(withTitle: "Оставить без обработки")
 skip.keyEquivalent = "\u{1b}"
-if !arguments.discardOnSkip {
+if !isSobesTech {
     alert.addButton(withTitle: "Только расшифровка")
 }
 
 let response = alert.runModal()
-let transcriptOnly = !arguments.discardOnSkip && response == .alertThirdButtonReturn
+let transcriptOnly = !isSobesTech && response == .alertThirdButtonReturn
 guard response == .alertFirstButtonReturn || transcriptOnly else {
-    if arguments.discardOnSkip {
+    if isSobesTech {
         do {
             try FileManager.default.removeItem(atPath: arguments.recording)
         } catch {
@@ -110,7 +111,11 @@ let options = transcriptOnly ? ["--transcript-only"] : [
     "--delete-source=\(deleteSource.state == .on)",
     "--audio-mode=\(mergeAudio.state == .on ? "merge" : "preserve")",
 ]
-task.arguments = ["enqueue", "--config", arguments.config] + options + [arguments.recording]
+if let receipt = arguments.sobesTechReceipt {
+    task.arguments = ["enqueue-sobestech", "--config", arguments.config] + options + [receipt, arguments.recording]
+} else {
+    task.arguments = ["enqueue", "--config", arguments.config] + options + [arguments.recording]
+}
 task.standardError = errorPipe
 
 do {

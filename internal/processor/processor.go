@@ -264,7 +264,7 @@ func (p Pipeline) Process(ctx context.Context, inputPath string, options policy.
 	return p.ProcessWithSource(ctx, inputPath, options, nil)
 }
 
-// ProcessWithSource binds queued transcript-only work to the selected recording.
+// ProcessWithSource binds queued work with an identity to the selected recording.
 // Direct processing captures the identity as it starts.
 func (p Pipeline) ProcessWithSource(ctx context.Context, inputPath string, options policy.Options, expectedSource *media.FileIdentity) (Result, error) {
 	if err := options.Validate(); err != nil {
@@ -287,13 +287,17 @@ func (p Pipeline) ProcessWithSource(ctx context.Context, inputPath string, optio
 	finalManifest := filepath.Join(finalDir, "manifest.json")
 
 	if _, err := os.Stat(finalDir); err == nil {
-		return p.finishExisting(ctx, resolvedInput, finalDir, finalVideo, finalTranscript, finalManifest, options)
+		return p.finishExisting(ctx, resolvedInput, finalDir, finalVideo, finalTranscript, finalManifest, options, expectedSource)
 	} else if !os.IsNotExist(err) {
 		return Result{}, fmt.Errorf("inspect final directory: %w", err)
 	}
 	initialSourceIdentity, err := media.InspectFileIdentity(resolvedInput)
 	if err != nil {
 		return Result{}, err
+	}
+
+	if expectedSource != nil && initialSourceIdentity != *expectedSource {
+		return Result{}, fmt.Errorf("source changed after enqueue; source kept")
 	}
 
 	sourceProbe, err := p.Probe(ctx, p.Config.FFprobeCommand, resolvedInput)
@@ -699,23 +703,67 @@ func stageTimeout(durationSeconds, realtimeDivisor float64, minimum time.Duratio
 	return timeout
 }
 
-func (p Pipeline) finishExisting(ctx context.Context, inputPath, finalDir, videoPath, transcriptPath, manifestPath string, options policy.Options) (Result, error) {
+// VerifyPublishedCompression reopens the durable published files without
+// touching the staging input. The manifest must bind them to the queued copy.
+func (p Pipeline) VerifyPublishedCompression(ctx context.Context, inputPath, finalDir string, options policy.Options, expectedSource media.FileIdentity) (Result, error) {
+	inputPath, err := p.resolveInputPath(inputPath)
+	if err != nil {
+		return Result{}, err
+	}
+	videoPath := filepath.Join(finalDir, "recording.mp4")
+	transcriptPath := filepath.Join(finalDir, "transcript.md")
+	manifestPath := filepath.Join(finalDir, "manifest.json")
+	saved, output, err := p.readPublishedCompression(ctx, inputPath, finalDir, videoPath, transcriptPath, manifestPath, options)
+	if err != nil {
+		return Result{}, err
+	}
+	if saved.SourceIdentity != expectedSource {
+		return Result{}, fmt.Errorf("published result belongs to a different source identity")
+	}
+	if err := p.validateCompressedProbe(saved, saved.SourceProbe, output); err != nil {
+		return Result{}, err
+	}
+	decodeCtx, cancel := context.WithTimeout(ctx, compressionTimeout(output.DurationSeconds()))
+	defer cancel()
+	if err := media.VerifyVideoPlayback(decodeCtx, p.Config.FFmpegCommand, videoPath, saved.SourceProbe, output); err != nil {
+		return Result{}, err
+	}
+	if err := saved.AudioVerification.ValidateOutput(ctx, videoPath); err != nil {
+		return Result{}, err
+	}
+	if err := validateTranscript(transcriptPath, filepath.Base(finalDir), saved.ASR); err != nil {
+		return Result{}, err
+	}
+	for _, path := range []string{videoPath, transcriptPath, manifestPath} {
+		if err := syncFile(path); err != nil {
+			return Result{}, err
+		}
+	}
+	for _, path := range []string{finalDir, p.Config.OutputDir} {
+		if err := syncDir(path); err != nil {
+			return Result{}, err
+		}
+	}
+	return resultFromManifest(inputPath, finalDir, videoPath, transcriptPath, manifestPath, saved, output), nil
+}
+
+func (p Pipeline) readPublishedCompression(ctx context.Context, inputPath, finalDir, videoPath, transcriptPath, manifestPath string, options policy.Options) (manifest, media.Probe, error) {
 	payload, err := os.ReadFile(manifestPath)
 	if err != nil {
-		return Result{}, fmt.Errorf("final directory already exists without readable manifest: %w", err)
+		return manifest{}, media.Probe{}, fmt.Errorf("final directory already exists without readable manifest: %w", err)
 	}
 	var saved manifest
 	if err := json.Unmarshal(payload, &saved); err != nil {
-		return Result{}, fmt.Errorf("decode existing manifest: %w", err)
+		return manifest{}, media.Probe{}, fmt.Errorf("decode existing manifest: %w", err)
 	}
 	if saved.Version != manifestVersion {
-		return Result{}, fmt.Errorf("existing manifest version is %d, want %d", saved.Version, manifestVersion)
+		return manifest{}, media.Probe{}, fmt.Errorf("existing manifest version is %d, want %d", saved.Version, manifestVersion)
 	}
 	if saved.SourcePath != inputPath {
-		return Result{}, fmt.Errorf("final directory belongs to different source %s", saved.SourcePath)
+		return manifest{}, media.Probe{}, fmt.Errorf("final directory belongs to different source %s", saved.SourcePath)
 	}
 	if saved.Options != options {
-		return Result{}, fmt.Errorf("existing result belongs to different processing options")
+		return manifest{}, media.Probe{}, fmt.Errorf("existing result belongs to different processing options")
 	}
 	expectedAudioTracks := saved.SourceProbe.AudioCount()
 	if options.AudioMode == policy.AudioMerge {
@@ -725,34 +773,53 @@ func (p Pipeline) finishExisting(ctx context.Context, inputPath, finalDir, video
 		saved.Compression.SourceAudioTracks != saved.SourceProbe.AudioCount() ||
 		saved.Compression.OutputAudioTracks != expectedAudioTracks ||
 		!allowedAudioBitrate(p.Config.AudioBitrateKbps, saved.Compression.AudioBitrateKbps) {
-		return Result{}, fmt.Errorf("existing compression settings are invalid")
+		return manifest{}, media.Probe{}, fmt.Errorf("existing compression settings are invalid")
 	}
 	if err := validateTranscript(transcriptPath, filepath.Base(finalDir), saved.ASR); err != nil {
-		return Result{}, err
+		return manifest{}, media.Probe{}, err
 	}
 	currentOutput, err := p.Probe(ctx, p.Config.FFprobeCommand, videoPath)
 	if err != nil {
-		return Result{}, fmt.Errorf("probe existing compressed output: %w", err)
+		return manifest{}, media.Probe{}, fmt.Errorf("probe existing compressed output: %w", err)
 	}
 	if !reflect.DeepEqual(currentOutput, saved.OutputProbe) {
-		return Result{}, fmt.Errorf("existing output media probe differs from its manifest")
+		return manifest{}, media.Probe{}, fmt.Errorf("existing output media probe differs from its manifest")
 	}
 	if saved.AudioVerification.SourceTracks != saved.SourceProbe.AudioCount() || saved.AudioVerification.OutputTracks != currentOutput.AudioCount() || saved.AudioVerification.Merge != (options.AudioMode == policy.AudioMerge) {
-		return Result{}, fmt.Errorf("existing audio verification does not cover the selected tracks; source kept")
+		return manifest{}, media.Probe{}, fmt.Errorf("existing audio verification does not cover the selected tracks; source kept")
 	}
 	if err := saved.AudioVerification.ValidateOutput(ctx, videoPath); err != nil {
-		return Result{}, fmt.Errorf("existing output lacks valid audio preservation proof; source kept: %w", err)
+		return manifest{}, media.Probe{}, fmt.Errorf("existing output lacks valid audio preservation proof; source kept: %w", err)
+	}
+
+	return saved, currentOutput, nil
+}
+
+func (p Pipeline) validateCompressedProbe(saved manifest, source, output media.Probe) error {
+	if err := media.ValidateCompressed(source, output, p.Config.OutputWidth, p.Config.OutputHeight, p.Config.OutputFPS, saved.Compression.AudioBitrateKbps, saved.Compression.OutputAudioTracks); err != nil {
+		return fmt.Errorf("validate existing compressed output: %w", err)
+	}
+	if err := media.ValidateSizeLimit(source, output, p.Config.MaxOutputSizePercent); err != nil {
+		return fmt.Errorf("validate existing compressed output: %w", err)
+	}
+	return nil
+}
+
+func (p Pipeline) finishExisting(ctx context.Context, inputPath, finalDir, videoPath, transcriptPath, manifestPath string, options policy.Options, expectedSource *media.FileIdentity) (Result, error) {
+	saved, currentOutput, err := p.readPublishedCompression(ctx, inputPath, finalDir, videoPath, transcriptPath, manifestPath, options)
+	if err != nil {
+		return Result{}, err
+	}
+	if expectedSource != nil && saved.SourceIdentity != *expectedSource {
+		return Result{}, fmt.Errorf("published result belongs to a different source identity")
 	}
 	currentIdentity, identityErr := media.InspectFileIdentity(inputPath)
 	if errors.Is(identityErr, os.ErrNotExist) {
 		if !options.DeleteSource {
 			return Result{}, fmt.Errorf("source is unavailable for a keep-source result: %w", identityErr)
 		}
-		if err := media.ValidateCompressed(saved.SourceProbe, currentOutput, p.Config.OutputWidth, p.Config.OutputHeight, p.Config.OutputFPS, saved.Compression.AudioBitrateKbps, saved.Compression.OutputAudioTracks); err != nil {
-			return Result{}, fmt.Errorf("validate existing compressed output after source deletion: %w", err)
-		}
-		if err := media.ValidateSizeLimit(saved.SourceProbe, currentOutput, p.Config.MaxOutputSizePercent); err != nil {
-			return Result{}, fmt.Errorf("validate existing compressed output after source deletion: %w", err)
+		if err := p.validateCompressedProbe(saved, saved.SourceProbe, currentOutput); err != nil {
+			return Result{}, err
 		}
 		return resultFromManifest(inputPath, finalDir, videoPath, transcriptPath, manifestPath, saved, currentOutput), nil
 	}
@@ -766,11 +833,8 @@ func (p Pipeline) finishExisting(ctx context.Context, inputPath, finalDir, video
 	if err != nil {
 		return Result{}, fmt.Errorf("probe source before retry deletion: %w", err)
 	}
-	if err := media.ValidateCompressed(currentSource, currentOutput, p.Config.OutputWidth, p.Config.OutputHeight, p.Config.OutputFPS, saved.Compression.AudioBitrateKbps, saved.Compression.OutputAudioTracks); err != nil {
-		return Result{}, fmt.Errorf("validate existing compressed output: %w", err)
-	}
-	if err := media.ValidateSizeLimit(currentSource, currentOutput, p.Config.MaxOutputSizePercent); err != nil {
-		return Result{}, fmt.Errorf("validate existing compressed output: %w", err)
+	if err := p.validateCompressedProbe(saved, currentSource, currentOutput); err != nil {
+		return Result{}, err
 	}
 	if options.DeleteSource {
 		if err := saved.AudioVerification.ValidateSource(ctx, inputPath); err != nil {
