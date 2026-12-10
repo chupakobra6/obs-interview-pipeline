@@ -122,7 +122,7 @@ func (r Runner) transcribe(ctx context.Context, inputPath, workDir string, cover
 		return Result{}, fmt.Errorf("build telegram-harvest ASR entrypoint: %w: %s", err, compact(buildOutput))
 	}
 	transcriptPath := filepath.Join(workDir, "telegram-harvest-transcript.txt")
-	args := transcribeArgs(inputPath, transcriptPath)
+	args := transcribeArgs(inputPath, transcriptPath, r.Config.TranscriptionLanguage)
 	if coverageReport {
 		args = append(args, "--report-full-speech-coverage")
 	}
@@ -146,10 +146,11 @@ func (r Runner) transcribe(ctx context.Context, inputPath, workDir string, cover
 	return decodeHarvestResponse(stdout.Bytes(), transcriptPath)
 }
 
-func transcribeArgs(inputPath, transcriptPath string) []string {
+func transcribeArgs(inputPath, transcriptPath, language string) []string {
 	return []string{
 		"--profile", "main",
 		"transcribe-file",
+		"--language", language,
 		"--input", inputPath,
 		"--output", transcriptPath,
 	}
@@ -207,12 +208,8 @@ func decodeHarvestResponseWithValidation(payload []byte, transcriptPath string, 
 	); err != nil {
 		return Result{}, err
 	}
-	if response.ValidationStatus == harvestValidationNoSpeech {
-		if response.SpeechDetected || strings.TrimSpace(response.Text) != "" {
-			return Result{}, fmt.Errorf("telegram-harvest no-speech result contains detected speech or transcript")
-		}
-	} else if strings.TrimSpace(response.Text) == "" {
-		return Result{}, fmt.Errorf("telegram-harvest ASR returned no transcript for interview input")
+	if err := validateTranscriptSpeech(response.ValidationStatus, response.SpeechDetected, response.Text); err != nil {
+		return Result{}, err
 	}
 	transcript, err := os.ReadFile(transcriptPath)
 	if err != nil {
@@ -242,19 +239,45 @@ func decodeHarvestResponseWithValidation(payload []byte, transcriptPath string, 
 	}, nil
 }
 
+func validateTranscriptSpeech(status string, speechDetected bool, text string) error {
+	hasText := strings.TrimSpace(text) != ""
+	switch status {
+	case harvestValidationNoSpeech:
+		if speechDetected || hasText {
+			return fmt.Errorf("telegram-harvest no-speech result contains detected speech or transcript")
+		}
+		return nil
+	case harvestValidationTranscribed, harvestValidationCoverage, harvestValidationFullCoverage, HarvestValidationUnconfirmed:
+		// All recognized speech statuses require a real transcript.
+	default:
+		return fmt.Errorf("unsupported telegram-harvest transcript status %q", status)
+	}
+	if !hasText {
+		return fmt.Errorf("telegram-harvest ASR returned no transcript for interview input")
+	}
+	if !speechDetected {
+		return fmt.Errorf("telegram-harvest ASR returned a transcript without detected speech")
+	}
+	return nil
+}
+
 // ValidateRuntimeCheckResponse validates only the public Harvest contract.
 // Model, accelerator, decode and VAD policy are owned and verified by Harvest.
-func ValidateRuntimeCheckResponse(payload []byte) error {
+func ValidateRuntimeCheckResponse(payload []byte, language string) error {
 	var response struct {
-		ContractVersion  int    `json:"contract_version"`
-		Status           string `json:"status"`
-		ProfileID        string `json:"profile_id"`
-		ValidationStatus string `json:"validation_status"`
+		ContractVersion  int             `json:"contract_version"`
+		Status           string          `json:"status"`
+		ProfileID        string          `json:"profile_id"`
+		ValidationStatus string          `json:"validation_status"`
+		Backend          json.RawMessage `json:"backend"`
 	}
 	if err := json.Unmarshal(payload, &response); err != nil {
 		return fmt.Errorf("decode telegram-harvest ASR check: %w: %s", err, compact(payload))
 	}
-	return validateHarvestContract(response.ContractVersion, response.Status, response.ProfileID, response.ValidationStatus, []string{harvestValidationRuntimeReady}, " check")
+	if err := validateHarvestContract(response.ContractVersion, response.Status, response.ProfileID, response.ValidationStatus, []string{harvestValidationRuntimeReady}, " check"); err != nil {
+		return err
+	}
+	return validateRequestedLanguage(response.Backend, language)
 }
 
 func validateHarvestContract(contractVersion int, status, profileID, validationStatus string, expectedValidationStatuses []string, operation string) error {

@@ -139,9 +139,9 @@ func TestToolEnvironmentProvidesHomebrewToLaunchAgentChild(t *testing.T) {
 }
 
 func TestTranscribeArgsUseUnifiedAdaptiveProfile(t *testing.T) {
-	args := transcribeArgs("/tmp/interview.mp4", "/tmp/transcript.txt")
+	args := transcribeArgs("/tmp/interview.mp4", "/tmp/transcript.txt", "ru")
 	joined := strings.Join(args, " ")
-	for _, want := range []string{"--profile main", "transcribe-file", "--input /tmp/interview.mp4", "--output /tmp/transcript.txt"} {
+	for _, want := range []string{"--profile main", "transcribe-file", "--language ru", "--input /tmp/interview.mp4", "--output /tmp/transcript.txt"} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("transcribe args %q missing %q", joined, want)
 		}
@@ -238,6 +238,17 @@ func TestDecodeHarvestResponseRejectsConflictingNoSpeech(t *testing.T) {
 	}
 }
 
+func TestDecodeHarvestResponseRejectsTranscriptWithoutDetectedSpeech(t *testing.T) {
+	transcriptPath := filepath.Join(t.TempDir(), "transcript.txt")
+	if err := os.WriteFile(transcriptPath, []byte("Речь"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte(`{"contract_version":4,"status":"ok","profile_id":"adaptive-media-v2","validation_status":"transcribed","speech_detected":false,"text":"Речь"}`)
+	if _, err := decodeHarvestResponse(payload, transcriptPath); err == nil || !strings.Contains(err.Error(), "without detected speech") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
 func TestDecodeHarvestResponseRejectsTranscriptMismatch(t *testing.T) {
 	dir := t.TempDir()
 	transcriptPath := filepath.Join(dir, "transcript.txt")
@@ -251,6 +262,7 @@ func TestDecodeHarvestResponseRejectsTranscriptMismatch(t *testing.T) {
 		ValidationStatus: harvestValidationCoverage,
 	}
 	base.Text = "JSON text"
+	base.SpeechDetected = true
 	payload, _ := json.Marshal(base)
 	if _, err := decodeHarvestResponse(payload, transcriptPath); err == nil || !strings.Contains(err.Error(), "differs") {
 		t.Fatalf("unexpected mismatch error: %v", err)
@@ -278,9 +290,12 @@ func TestDecodeHarvestResponseRejectsEmptyInterviewTranscript(t *testing.T) {
 }
 
 func TestValidateRuntimeCheckResponseUsesPublicContract(t *testing.T) {
-	payload := []byte(`{"contract_version":4,"status":"ok","profile_id":"adaptive-media-v2","validation_status":"runtime-ready","backend":{"arbitrary":true}}`)
-	if err := ValidateRuntimeCheckResponse(payload); err != nil {
+	payload := []byte(`{"contract_version":4,"status":"ok","profile_id":"adaptive-media-v2","validation_status":"runtime-ready","backend":{"language":"ru","arbitrary":true}}`)
+	if err := ValidateRuntimeCheckResponse(payload, "ru"); err != nil {
 		t.Fatal(err)
+	}
+	if err := ValidateRuntimeCheckResponse(payload, "en"); err == nil || !strings.Contains(err.Error(), "requested language") {
+		t.Fatalf("check accepted the wrong configured language: %v", err)
 	}
 	for _, invalid := range [][]byte{
 		[]byte(`{"contract_version":3,"status":"ok","profile_id":"adaptive-media-v2","validation_status":"runtime-ready"}`),
@@ -288,7 +303,7 @@ func TestValidateRuntimeCheckResponseUsesPublicContract(t *testing.T) {
 		[]byte(`{"contract_version":4,"status":"ok","profile_id":"legacy-profile","validation_status":"runtime-ready"}`),
 		[]byte(`{"contract_version":4,"status":"ok","profile_id":"adaptive-media-v2","validation_status":"coverage-validated"}`),
 	} {
-		if err := ValidateRuntimeCheckResponse(invalid); err == nil {
+		if err := ValidateRuntimeCheckResponse(invalid, "ru"); err == nil {
 			t.Fatalf("invalid check response was accepted: %s", invalid)
 		}
 	}

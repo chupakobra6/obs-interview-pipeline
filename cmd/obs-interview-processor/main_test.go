@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -225,6 +226,142 @@ func TestQueueCommandsShareLockAndDoNotReplayFinishedJob(t *testing.T) {
 		t.Fatalf("queue entry still present: %v", err)
 	}
 	checkStatus("done")
+}
+
+func TestRunQueueBindsDeletionToTheRecordingSelectedAtEnqueue(t *testing.T) {
+	for _, scenario := range []struct {
+		name         string
+		deleteSource bool
+		legacy       bool
+		wantError    string
+		wantProbe    bool
+	}{
+		{name: "replacement", deleteSource: true, wantError: "source changed after enqueue"},
+		{name: "legacy deletion", deleteSource: true, legacy: true, wantError: "no source identity"},
+		{name: "legacy keep-source", legacy: true, wantError: "probe source", wantProbe: true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			home := t.TempDir()
+			cfg := config.Default(home)
+			cfg.Notifications = false
+			cfg.FFprobeCommand = filepath.Join(home, "ffprobe")
+			if err := os.MkdirAll(cfg.AllowedInputDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(cfg.FFprobeCommand, []byte("#!/bin/sh\n: > \"$0.started\"\nexit 1\n"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			cfgPath := filepath.Join(home, "config.json")
+			if err := config.Write(cfgPath, cfg); err != nil {
+				t.Fatal(err)
+			}
+
+			recording := filepath.Join(cfg.AllowedInputDir, "selected.mp4")
+			if err := os.WriteFile(recording, []byte("selected recording"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			var stdout, stderr bytes.Buffer
+			args := []string{"enqueue", "--config", cfgPath, fmt.Sprintf("--delete-source=%t", scenario.deleteSource), recording}
+			if code := run(args, &stdout, &stderr); code != 0 {
+				t.Fatalf("enqueue: %d %q", code, stderr.String())
+			}
+			var job jobqueue.Job
+			if err := json.Unmarshal(stdout.Bytes(), &job); err != nil {
+				t.Fatal(err)
+			}
+			wantSource := "selected recording"
+			if scenario.legacy {
+				job.Source = nil
+				payload, err := json.Marshal(job)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(cfg.QueueDir(), job.ID+".json"), payload, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				// Write the replacement separately to guarantee it has a new inode.
+				wantSource = "replacement recording"
+				replacement := filepath.Join(cfg.AllowedInputDir, "replacement.mp4")
+				if err := os.WriteFile(replacement, []byte(wantSource), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Rename(replacement, recording); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			if err := runQueue(context.Background(), cfg, io.Discard, io.Discard); err != nil {
+				t.Fatal(err)
+			}
+			status, err := jobqueue.Lookup(cfg, job.ID)
+			if err != nil || status.Status != "failed" || status.Path != recording || !strings.Contains(status.Error, scenario.wantError) {
+				t.Fatalf("wrong failed receipt: %+v, %v", status, err)
+			}
+			if current, err := os.ReadFile(recording); err != nil || string(current) != wantSource {
+				t.Fatalf("source was changed: %q, %v", current, err)
+			}
+			if _, err := os.Stat(cfg.FFprobeCommand + ".started"); scenario.wantProbe && err != nil || !scenario.wantProbe && !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("unexpected probe activity (want %t): %v", scenario.wantProbe, err)
+			}
+		})
+	}
+}
+
+func TestRunQueueIsolatesCorruptTerminalReceipt(t *testing.T) {
+	cfg := config.Default(t.TempDir())
+	cfg.Notifications = false
+	if err := os.MkdirAll(cfg.AllowedInputDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var jobs []jobqueue.Job
+	for _, name := range []string{"first.mp4", "second.mp4"} {
+		recording := filepath.Join(cfg.AllowedInputDir, name)
+		if err := os.WriteFile(recording, []byte("synthetic recording"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		job, err := jobqueue.Enqueue(cfg, recording, policy.Options{AudioMode: policy.AudioPreserve})
+		if err != nil {
+			t.Fatal(err)
+		}
+		jobs = append(jobs, job)
+	}
+	if err := os.MkdirAll(cfg.DoneDir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	name := jobs[0].ID + ".json"
+	terminal := filepath.Join(cfg.DoneDir(), name)
+	const corrupt = `{"id":`
+	if err := os.WriteFile(terminal, []byte(corrupt), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// The healthy queue entry is processed; its disposable input is not valid media.
+	cfg.FFprobeCommand = filepath.Join(cfg.StateDir, "unavailable-probe")
+	var stdout, stderr bytes.Buffer
+	if err := runQueue(context.Background(), cfg, &stdout, &stderr); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(stdout.String(), jobs[0].Path) || !strings.Contains(stdout.String(), jobs[1].Path) || !strings.Contains(stderr.String(), "quarantined") {
+		t.Fatalf("unexpected processing, stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}
+	if payload, err := os.ReadFile(terminal); err != nil || string(payload) != corrupt {
+		t.Fatalf("corrupt terminal receipt was changed: %q, %v", payload, err)
+	}
+	recovered, err := filepath.Glob(filepath.Join(cfg.StateDir, "queue-conflicts", "*", name))
+	if err != nil || len(recovered) != 1 {
+		t.Fatalf("quarantined queue records: %v, %v", recovered, err)
+	}
+	if payload, err := os.ReadFile(recovered[0]); err != nil || !bytes.Contains(payload, []byte(jobs[0].ID)) {
+		t.Fatalf("quarantined queue record does not preserve the job: %q, %v", payload, err)
+	}
+	if status, err := jobqueue.Lookup(cfg, jobs[1].ID); err != nil || status.Status != "failed" || !strings.Contains(status.Error, "probe source") {
+		t.Fatalf("unrelated job did not finish: %+v, %v", status, err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if err := runQueue(context.Background(), cfg, &stdout, &stderr); err != nil || stdout.Len() != 0 || stderr.Len() != 0 {
+		t.Fatalf("next run repeated work or diagnostics: %v stdout=%q stderr=%q", err, stdout.String(), stderr.String())
+	}
 }
 
 func TestRunQueueKeepsJobsPendingOnCancellation(t *testing.T) {

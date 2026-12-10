@@ -46,6 +46,9 @@ func TestLoadForInstallMigratesLegacyWhisperConfig(t *testing.T) {
 	if cfg.TelegramHarvestRoot != filepath.Join(dir, "projects", "telegram-harvest") {
 		t.Fatalf("unexpected Harvest root: %s", cfg.TelegramHarvestRoot)
 	}
+	if cfg.TranscriptionLanguage != "ru" {
+		t.Fatalf("language after migration = %q, want ru", cfg.TranscriptionLanguage)
+	}
 	if cfg.SobesTechInputDir != filepath.Join(dir, "Library", "Application Support", "com.pers0na2.identityproxy", "interview_recordings") || cfg.SobesTechSettleSeconds != DefaultSobesTechSettleSecs {
 		t.Fatalf("migration did not apply SobesTech defaults: %+v", cfg)
 	}
@@ -64,6 +67,36 @@ func TestLoadForInstallMigratesLegacyWhisperConfig(t *testing.T) {
 	}
 	if _, err := Load(path); err != nil {
 		t.Fatalf("load migrated config: %v", err)
+	}
+}
+
+func TestLanguageMigrationPreservesCustomPathsAndCurrentPolicy(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	legacy := []byte(`{"version":6,"notifier_command":"/tmp/custom-notifier","prompt_command":"/tmp/custom-prompt"}`)
+	if err := os.WriteFile(path, legacy, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadForInstall(path, Default(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.TranscriptionLanguage != "ru" || cfg.NotifierCommand != "/tmp/custom-notifier" || cfg.PromptCommand != "/tmp/custom-prompt" {
+		t.Fatalf("migration did not preserve paths or apply language: %+v", cfg)
+	}
+	for _, language := range []string{"en", "auto"} {
+		cfg.TranscriptionLanguage = language
+		if err := Write(path, cfg); err != nil {
+			t.Fatal(err)
+		}
+		installed, err := LoadForInstall(path, Default(dir))
+		if err != nil || installed.TranscriptionLanguage != language {
+			t.Fatalf("reinstall lost language %q: %+v, %v", language, installed, err)
+		}
+	}
+	cfg.TranscriptionLanguage = "unknown"
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "transcription_language") {
+		t.Fatalf("invalid language was accepted: %v", err)
 	}
 }
 

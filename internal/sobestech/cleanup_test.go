@@ -19,7 +19,12 @@ import (
 type testTranscriber struct{ err error }
 
 func (s testTranscriber) Transcribe(context.Context, string, string) (asr.Result, error) {
-	return asr.Result{Text: "Синтетическое интервью.", SpeechDetected: true}, s.err
+	return asr.Result{
+		ContractVersion: 4, ProfileID: "adaptive-media-v2", ValidationStatus: "transcribed",
+		Text: "Синтетическое интервью.", SpeechDetected: true,
+		Backend:     []byte(`{"language":"ru"}`),
+		Diagnostics: []byte(`{"decoding_language":"ru","transcript_scripts":{"cyrillic_letters":21,"latin_letters":0,"other_letters":0}}`),
+	}, s.err
 }
 
 func TestSobesTechApprovedCleanup(t *testing.T) {
@@ -47,7 +52,7 @@ func TestSobesTechApprovedCleanup(t *testing.T) {
 	copy(freeBox, "\x00\x01\x00\x00free")
 	fixtureBytes = append(fixtureBytes, freeBox...)
 
-	for _, mode := range []string{"remove", "keep", "decline", "asr-error", "changed-mp4", "changed-json", "restore+retry", "video-decode-error", "legacy-done"} {
+	for _, mode := range []string{"remove", "keep", "decline", "asr-error", "changed-mp4", "changed-json", "restore+retry", "video-decode-error", "legacy-done", "changed-language"} {
 		t.Run(mode, func(t *testing.T) {
 			cfg := importerTestConfig(t.TempDir())
 			cfg.OutputWidth, cfg.OutputHeight, cfg.OutputFPS = 320, 240, 24
@@ -156,6 +161,10 @@ func TestSobesTechApprovedCleanup(t *testing.T) {
 			}
 
 			switch mode {
+			case "changed-language":
+				importer.Config.TranscriptionLanguage = "en"
+				checkImport("published ASR language")
+				assertExists(source, true)
 			case "changed-mp4":
 				info, err := os.Stat(source)
 				if err != nil {

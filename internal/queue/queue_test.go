@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/chupakobra6/obs-interview-pipeline/internal/config"
 	"github.com/chupakobra6/obs-interview-pipeline/internal/policy"
@@ -77,5 +78,48 @@ func TestLookupLegacyRejectedJob(t *testing.T) {
 	status, err := Lookup(cfg, "rejected")
 	if err != nil || status.Status != "failed" || status.Error != "decode job: unexpected end of JSON input" || status.Output != nil {
 		t.Fatalf("legacy rejected status = %#v, %v", status, err)
+	}
+}
+
+func TestConflictingTerminalDecisionDoesNotConsumePendingJob(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Config{StateDir: filepath.Join(dir, "state")}
+	source := filepath.Join(dir, "source.mp4")
+	if err := os.WriteFile(source, []byte("recording"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	queued, err := Enqueue(cfg, source, policy.Options{AudioMode: policy.AudioPreserve})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(cfg.DoneDir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	terminal := queued
+	terminal.FinishedAt = time.Now()
+	terminal.Options.DeleteSource = true
+	terminal.Output = &Output{FinalDir: dir, VideoPath: "recording.mp4", TranscriptPath: "transcript.md", ManifestPath: "manifest.json"}
+	staged, err := stageJSON(cfg.DoneDir(), terminal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := queued.ID + ".json"
+	if err := os.Rename(staged, filepath.Join(cfg.DoneDir(), name)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RemoveFinishedPending(cfg, filepath.Join(cfg.QueueDir(), name)); !errors.Is(err, ErrReceiptConflict) {
+		t.Fatalf("expected a terminal decision conflict: %v", err)
+	}
+	status, err := Lookup(cfg, queued.ID)
+	if err != nil || status.Status != "done" || status.Options != terminal.Options {
+		t.Fatalf("status no longer reads the prior receipt unchanged: %+v, %v", status, err)
+	}
+	paths, err := filepath.Glob(filepath.Join(cfg.StateDir, "queue-conflicts", "*", name))
+	if err != nil || len(paths) != 1 {
+		t.Fatalf("quarantined queue records: %v, %v", paths, err)
+	}
+	held, err := Read(paths[0])
+	if err != nil || held.ID != queued.ID || held.Options != queued.Options {
+		t.Fatalf("pending decision was not preserved: %+v, %v", held, err)
 	}
 }

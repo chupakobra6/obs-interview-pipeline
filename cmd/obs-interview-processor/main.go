@@ -412,12 +412,16 @@ func doctor(ctx context.Context, cfg config.Config, stdout io.Writer) error {
 	}
 	checks = append(checks, check{Name: "telegram-harvest-build", OK: buildErr == nil, Detail: oneLineDetail(harvestBuildDetail)})
 	if buildErr == nil {
-		asrCheck := exec.CommandContext(ctx, cfg.TelegramHarvestCommand, "--profile", "main", "transcribe-file", "--check")
+		asrCheck := exec.CommandContext(ctx, cfg.TelegramHarvestCommand, "--profile", "main", "transcribe-file", "--check", "--language", cfg.TranscriptionLanguage)
 		asrCheck.Dir = cfg.TelegramHarvestRoot
 		asrOutput, asrErr := asrCheck.CombinedOutput()
-		contractErr := asr.ValidateRuntimeCheckResponse(asrOutput)
+		contractErr := asr.ValidateRuntimeCheckResponse(asrOutput, cfg.TranscriptionLanguage)
 		asrOK := asrErr == nil && contractErr == nil
-		checks = append(checks, check{Name: "telegram-harvest-asr", OK: asrOK, Detail: oneLineDetail(string(asrOutput))})
+		asrDetail := string(asrOutput)
+		if asrErr == nil && contractErr != nil {
+			asrDetail = contractErr.Error() + "\n" + asrDetail
+		}
+		checks = append(checks, check{Name: "telegram-harvest-asr", OK: asrOK, Detail: oneLineDetail(asrDetail)})
 	}
 	encoderOutput, encoderErr := exec.CommandContext(ctx, cfg.FFmpegCommand, "-hide_banner", "-encoders").CombinedOutput()
 	checks = append(checks, check{Name: "hevc_videotoolbox", OK: encoderErr == nil && strings.Contains(string(encoderOutput), "hevc_videotoolbox"), Detail: "Apple VideoToolbox HEVC encoder"})
@@ -480,6 +484,10 @@ func runQueue(ctx context.Context, cfg config.Config, stdout, stderr io.Writer) 
 				return err
 			}
 			finished, err := jobqueue.RemoveFinishedPending(cfg, path)
+			if errors.Is(err, jobqueue.ErrReceiptConflict) {
+				fmt.Fprintf(stderr, "queue conflict: %v\n", err)
+				continue
+			}
 			if err != nil {
 				return err
 			}
@@ -500,7 +508,13 @@ func runQueue(ctx context.Context, cfg config.Config, stdout, stderr io.Writer) 
 				continue
 			}
 			fmt.Fprintf(stdout, "%s processing %s\n", time.Now().Format(time.RFC3339), job.Path)
-			result, processErr := pipeline.ProcessWithSource(ctx, job.Path, job.Options, job.Source)
+			var result processor.Result
+			var processErr error
+			if job.Options.DeleteSource && job.Source == nil {
+				processErr = errors.New("queued deletion has no source identity; source kept; enqueue the recording again if deletion is still wanted")
+			} else {
+				result, processErr = pipeline.ProcessWithSource(ctx, job.Path, job.Options, job.Source)
+			}
 			if err := ctx.Err(); processErr != nil && err != nil {
 				return err
 			}

@@ -98,6 +98,9 @@ func (p Pipeline) processTranscriptOnly(ctx context.Context, input, finalDir str
 	if err := validateTranscribedDuration(asrResult, mixDuration); err != nil {
 		return Result{}, err
 	}
+	if err := asrResult.ValidateLanguage(p.Config.TranscriptionLanguage); err != nil {
+		return Result{}, fmt.Errorf("validate ASR language; source kept: %w", err)
+	}
 	if err := proof.ValidateOutput(ctx, mix); err != nil {
 		return Result{}, fmt.Errorf("ASR input changed during transcription: %w", err)
 	}
@@ -216,6 +219,9 @@ func (p Pipeline) finishTranscriptOnly(ctx context.Context, input, finalDir stri
 	}
 	if err := validateTranscribedDuration(saved.ASR, mixDuration); err != nil {
 		return Result{}, err
+	}
+	if err := saved.ASR.ValidateLanguage(p.Config.TranscriptionLanguage); err != nil {
+		return Result{}, fmt.Errorf("validate published ASR language; source kept: %w", err)
 	}
 	if err := syncDir(p.Config.OutputDir); err != nil {
 		return Result{}, err

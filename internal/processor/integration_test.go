@@ -103,13 +103,18 @@ func TestDisposableFFmpegIntegration(t *testing.T) {
 		shortMicrophone bool
 		sourceTracks    int
 	}{
-		{name: "preserve", audioMode: policy.AudioPreserve, outputTracks: 3, sourceTracks: 3},
+		{name: "preserve", audioMode: policy.AudioPreserve, outputTracks: 2, sourceTracks: 2},
 		{name: "merge", audioMode: policy.AudioMerge, outputTracks: 1, sourceTracks: 3},
 		{name: "merge-short-microphone", audioMode: policy.AudioMerge, outputTracks: 1, shortMicrophone: true, sourceTracks: 3},
 		{name: "merge-single", audioMode: policy.AudioMerge, outputTracks: 1, sourceTracks: 1},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			source := filepath.Join(cfg.AllowedInputDir, "synthetic-"+test.name+".mp4")
+			firstAudio := "sine=frequency=440:sample_rate=48000"
+			if test.audioMode == policy.AudioPreserve {
+				// Only the second track contains sound after two seconds.
+				firstAudio += ":duration=2"
+			}
 			microphone := "sine=frequency=550:sample_rate=48000"
 			if test.shortMicrophone {
 				microphone += ":duration=2"
@@ -117,7 +122,7 @@ func TestDisposableFFmpegIntegration(t *testing.T) {
 			args := []string{
 				"-hide_banner", "-loglevel", "error", "-y",
 				"-f", "lavfi", "-i", "color=c=0x20242b:size=1512x982:rate=30",
-				"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
+				"-f", "lavfi", "-i", firstAudio,
 				"-f", "lavfi", "-i", microphone,
 				"-f", "lavfi", "-i", "sine=frequency=660:sample_rate=48000",
 				"-t", "6", "-map", "0:v:0",
@@ -173,8 +178,28 @@ func TestDisposableFFmpegIntegration(t *testing.T) {
 				}
 				pipeline.Compressor = realCompressor
 			}
-			pipeline.Transcriber = transcriberFunc(func(context.Context, string, string) (asr.Result, error) {
-				return asr.Result{Text: "Синтетическая расшифровка.", SpeechDetected: true, MetalConfirmed: true}, nil
+			pipeline.Transcriber = transcriberFunc(func(ctx context.Context, input, work string) (asr.Result, error) {
+				if test.audioMode == policy.AudioPreserve {
+					if filepath.Dir(input) != work || filepath.Ext(input) != ".flac" {
+						t.Fatalf("ASR did not receive temporary FLAC from the workspace: %s", input)
+					}
+					sourceProbe, err := pipeline.Probe(ctx, cfg.FFprobeCommand, source)
+					if err != nil {
+						t.Fatal(err)
+					}
+					mixProbe, err := pipeline.Probe(ctx, cfg.FFprobeCommand, input)
+					if err != nil {
+						t.Fatal(err)
+					}
+					proof, err := media.VerifyTranscriptionMix(ctx, cfg.FFmpegCommand, source, input, sourceProbe, mixProbe)
+					if err != nil {
+						t.Fatalf("ASR input lost sound from an original track: %v", err)
+					}
+					if !proof.Complete || proof.SourceSamples[0] > 3*48000 || proof.SourceSamples[1] < 5*48000 || proof.OutputSamples[0] < 5*48000 {
+						t.Fatalf("ASR input did not retain the second track's tail: %+v", proof)
+					}
+				}
+				return syntheticTranscript("Синтетическая расшифровка."), nil
 			})
 			result, err := pipeline.Process(context.Background(), source, policy.Options{DeleteSource: true, AudioMode: test.audioMode})
 			if err != nil {
@@ -182,6 +207,10 @@ func TestDisposableFFmpegIntegration(t *testing.T) {
 			}
 			if _, err := os.Stat(source); !os.IsNotExist(err) {
 				t.Fatalf("source was not deleted: %v", err)
+			}
+			entries, err := os.ReadDir(result.FinalDir)
+			if err != nil || len(entries) != 3 || entries[0].Name() != "manifest.json" || entries[1].Name() != "recording.mp4" || entries[2].Name() != "transcript.md" {
+				t.Fatalf("unexpected published files: %v, %v", entries, err)
 			}
 			if test.shortMicrophone {
 				// The independent PCM reference checks all three distinct input tones,

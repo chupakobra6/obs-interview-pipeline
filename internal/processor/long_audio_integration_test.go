@@ -48,7 +48,7 @@ func TestDisposableLongAudioIntegration(t *testing.T) {
 		"-t", "2004", "-map", "0:v:0", "-map", "1:a:0", "-map", "2:a:0", "-map", "3:a:0", "-c:v", "copy", "-c:a", "aac", "-b:a", "160k", source)
 	p := New(cfg)
 	p.Transcriber = transcriberFunc(func(context.Context, string, string) (asr.Result, error) {
-		return asr.Result{Text: "Длинная синтетическая проверка.", SpeechDetected: true, MetalConfirmed: true}, nil
+		return syntheticTranscript("Длинная синтетическая проверка."), nil
 	})
 	r, err := p.Process(ctx, source, policy.Options{AudioMode: policy.AudioMerge})
 	if err != nil {

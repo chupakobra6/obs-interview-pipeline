@@ -189,6 +189,7 @@ type ProbeFunc func(context.Context, string, string) (media.Probe, error)
 type RemoveFunc func(string) error
 type TrashFunc func(context.Context, string) error
 type AudioVerifyFunc func(context.Context, string, string, string, media.Probe, media.Probe, bool) (media.AudioVerification, error)
+type VideoVerifyFunc func(context.Context, string, string, string, media.Probe, media.Probe) error
 
 type Pipeline struct {
 	Config      config.Config
@@ -198,6 +199,7 @@ type Pipeline struct {
 	Remove      RemoveFunc
 	Trash       TrashFunc
 	VerifyAudio AudioVerifyFunc
+	VerifyVideo VideoVerifyFunc
 }
 
 type Result struct {
@@ -216,16 +218,17 @@ type Result struct {
 }
 
 type manifest struct {
-	Version           int                     `json:"version"`
-	SourcePath        string                  `json:"source_path"`
-	SourceIdentity    media.FileIdentity      `json:"source_identity"`
-	SourceProbe       media.Probe             `json:"source_probe"`
-	OutputProbe       media.Probe             `json:"output_probe"`
-	ASR               asr.Result              `json:"asr"`
-	Compression       Compression             `json:"compression"`
-	AudioVerification media.AudioVerification `json:"audio_verification"`
-	Options           policy.Options          `json:"options"`
-	CompletedAt       time.Time               `json:"completed_at"`
+	Version             int                     `json:"version"`
+	SourcePath          string                  `json:"source_path"`
+	SourceIdentity      media.FileIdentity      `json:"source_identity"`
+	SourceProbe         media.Probe             `json:"source_probe"`
+	OutputProbe         media.Probe             `json:"output_probe"`
+	ASR                 asr.Result              `json:"asr"`
+	Compression         Compression             `json:"compression"`
+	AudioVerification   media.AudioVerification `json:"audio_verification"`
+	VideoPlaybackSHA256 string                  `json:"video_playback_sha256,omitempty"`
+	Options             policy.Options          `json:"options"`
+	CompletedAt         time.Time               `json:"completed_at"`
 }
 
 type compressionSettings struct {
@@ -257,6 +260,7 @@ func New(cfg config.Config) Pipeline {
 		Remove:      os.Remove,
 		Trash:       moveToTrash,
 		VerifyAudio: media.VerifyAudio,
+		VerifyVideo: media.VerifyVideoPlayback,
 	}
 }
 
@@ -338,17 +342,48 @@ func (p Pipeline) ProcessWithSource(ctx context.Context, inputPath string, optio
 	if err != nil {
 		return Result{}, err
 	}
+	if options.DeleteSource {
+		if err := p.verifyVideoPlayback(ctx, resolvedInput, tempVideo, sourceProbe, outputProbe); err != nil {
+			// An audio-only checkpoint cannot authorize reusing video that failed playback.
+			err = errors.Join(err, os.Remove(tempCheckpoint))
+			return Result{}, fmt.Errorf("verify compressed video before publication; source kept: %w", err)
+		}
+	}
 	if err := os.RemoveAll(workDir); err != nil && !os.IsNotExist(err) {
 		return Result{}, fmt.Errorf("reset ASR work directory: %w", err)
 	}
 	asrInput := resolvedInput
-	if options.AudioMode == policy.AudioMerge && sourceProbe.AudioCount() > 1 {
-		// Harvest reads one audio stream. Use the verified mix so that ASR hears all voices.
+	useASRMix := options.AudioMode == policy.AudioPreserve && sourceProbe.AudioCount() > 1
+	var asrMixProof media.AudioVerification
+	if useASRMix {
+		// Keep the published tracks separate, but give Harvest one stream with all voices.
+		if err := os.MkdirAll(workDir, 0o700); err != nil {
+			return Result{}, fmt.Errorf("create ASR mix workspace: %w", err)
+		}
+		asrInput = filepath.Join(workDir, "asr.flac")
+		audioCtx, cancel := context.WithTimeout(ctx, compressionTimeout(sourceProbe.DurationSeconds()))
+		asrMixProof, err = p.prepareTranscriptionMix(audioCtx, resolvedInput, asrInput, sourceProbe)
+		cancel()
+		if err != nil {
+			return Result{}, fmt.Errorf("prepare verified ASR audio: %w", err)
+		}
+		if asrMixProof.SourceSHA256 != audioVerification.SourceSHA256 {
+			return Result{}, fmt.Errorf("source content changed between compression and audio preparation; source kept")
+		}
+	} else if options.AudioMode == policy.AudioMerge && sourceProbe.AudioCount() > 1 {
 		asrInput = tempVideo
 	}
 	asrResult, err := transcribeWithTimeout(ctx, p.Transcriber.Transcribe, asrInput, workDir, sourceProbe.DurationSeconds())
 	if err != nil {
 		return Result{}, err
+	}
+	if useASRMix {
+		if err := asrMixProof.ValidateOutput(ctx, asrInput); err != nil {
+			return Result{}, fmt.Errorf("ASR input changed during transcription: %w", err)
+		}
+	}
+	if err := asrResult.ValidateLanguage(p.Config.TranscriptionLanguage); err != nil {
+		return Result{}, fmt.Errorf("validate ASR language; source kept: %w", err)
 	}
 	if err := writeTranscript(tempTranscript, stem, asrResult); err != nil {
 		return Result{}, err
@@ -365,6 +400,9 @@ func (p Pipeline) ProcessWithSource(ctx context.Context, inputPath string, optio
 		AudioVerification: audioVerification,
 		Options:           options,
 		CompletedAt:       completedAt,
+	}
+	if options.DeleteSource {
+		manifestValue.VideoPlaybackSHA256 = audioVerification.OutputSHA256
 	}
 	if err := writeJSON(tempManifest, manifestValue); err != nil {
 		return Result{}, err
@@ -404,14 +442,8 @@ func (p Pipeline) ProcessWithSource(ctx context.Context, inputPath string, optio
 		return Result{}, err
 	}
 	if options.DeleteSource {
-		if err := audioVerification.ValidateOutput(ctx, finalVideo); err != nil {
-			return Result{}, fmt.Errorf("outputs published but source kept: audio verification failed before deletion: %w", err)
-		}
-		if err := audioVerification.ValidateSource(ctx, resolvedInput); err != nil {
-			return Result{}, fmt.Errorf("outputs published but source kept: source audio verification failed before deletion: %w", err)
-		}
-		if err := removeSourceIfUnchanged(resolvedInput, initialSourceIdentity, p.Remove); err != nil {
-			return Result{}, fmt.Errorf("processed outputs published but source deletion failed: %w", err)
+		if err := p.removePublishedSource(ctx, finalDir, finalVideo, finalTranscript, manifestValue); err != nil {
+			return Result{}, fmt.Errorf("processed outputs published but source kept: %w", err)
 		}
 	}
 	return Result{
@@ -703,6 +735,15 @@ func stageTimeout(durationSeconds, realtimeDivisor float64, minimum time.Duratio
 	return timeout
 }
 
+func (p Pipeline) verifyVideoPlayback(ctx context.Context, sourcePath, videoPath string, source, output media.Probe) error {
+	if p.VerifyVideo == nil {
+		return fmt.Errorf("video playback verifier unavailable")
+	}
+	decodeCtx, cancel := context.WithTimeout(ctx, compressionTimeout(output.DurationSeconds()))
+	defer cancel()
+	return p.VerifyVideo(decodeCtx, p.Config.FFmpegCommand, sourcePath, videoPath, source, output)
+}
+
 // VerifyPublishedCompression reopens the durable published files without
 // touching the staging input. The manifest must bind them to the queued copy.
 func (p Pipeline) VerifyPublishedCompression(ctx context.Context, inputPath, finalDir string, options policy.Options, expectedSource media.FileIdentity) (Result, error) {
@@ -723,9 +764,7 @@ func (p Pipeline) VerifyPublishedCompression(ctx context.Context, inputPath, fin
 	if err := p.validateCompressedProbe(saved, saved.SourceProbe, output); err != nil {
 		return Result{}, err
 	}
-	decodeCtx, cancel := context.WithTimeout(ctx, compressionTimeout(output.DurationSeconds()))
-	defer cancel()
-	if err := media.VerifyVideoPlayback(decodeCtx, p.Config.FFmpegCommand, videoPath, saved.SourceProbe, output); err != nil {
+	if err := p.verifyVideoPlayback(ctx, "", videoPath, saved.SourceProbe, output); err != nil {
 		return Result{}, err
 	}
 	if err := saved.AudioVerification.ValidateOutput(ctx, videoPath); err != nil {
@@ -778,6 +817,9 @@ func (p Pipeline) readPublishedCompression(ctx context.Context, inputPath, final
 	if err := validateTranscript(transcriptPath, filepath.Base(finalDir), saved.ASR); err != nil {
 		return manifest{}, media.Probe{}, err
 	}
+	if err := saved.ASR.ValidateLanguage(p.Config.TranscriptionLanguage); err != nil {
+		return manifest{}, media.Probe{}, fmt.Errorf("validate published ASR language; source kept: %w", err)
+	}
 	currentOutput, err := p.Probe(ctx, p.Config.FFprobeCommand, videoPath)
 	if err != nil {
 		return manifest{}, media.Probe{}, fmt.Errorf("probe existing compressed output: %w", err)
@@ -821,6 +863,9 @@ func (p Pipeline) finishExisting(ctx context.Context, inputPath, finalDir, video
 		if err := p.validateCompressedProbe(saved, saved.SourceProbe, currentOutput); err != nil {
 			return Result{}, err
 		}
+		if saved.VideoPlaybackSHA256 == "" || saved.VideoPlaybackSHA256 != saved.AudioVerification.OutputSHA256 {
+			return Result{}, fmt.Errorf("source is absent and published video has no matching playback proof")
+		}
 		return resultFromManifest(inputPath, finalDir, videoPath, transcriptPath, manifestPath, saved, currentOutput), nil
 	}
 	if identityErr != nil {
@@ -837,14 +882,46 @@ func (p Pipeline) finishExisting(ctx context.Context, inputPath, finalDir, video
 		return Result{}, err
 	}
 	if options.DeleteSource {
-		if err := saved.AudioVerification.ValidateSource(ctx, inputPath); err != nil {
-			return Result{}, fmt.Errorf("source content changed since audio verification; source kept: %w", err)
+		if err := p.verifyVideoPlayback(ctx, inputPath, videoPath, currentSource, currentOutput); err != nil {
+			return Result{}, fmt.Errorf("verify published video; source kept: %w", err)
 		}
-		if err := removeSourceIfUnchanged(inputPath, saved.SourceIdentity, p.Remove); err != nil {
+		if saved.VideoPlaybackSHA256 != saved.AudioVerification.OutputSHA256 {
+			if err := saved.AudioVerification.ValidateOutput(ctx, videoPath); err != nil {
+				return Result{}, fmt.Errorf("compressed output changed before committing playback proof: %w", err)
+			}
+			saved.VideoPlaybackSHA256 = saved.AudioVerification.OutputSHA256
+			if err := replacePublishedManifest(manifestPath, saved); err != nil {
+				return Result{}, fmt.Errorf("persist video playback proof before deleting source: %w", err)
+			}
+		}
+		if err := syncDir(finalDir); err != nil {
+			return Result{}, err
+		}
+		if err := syncDir(p.Config.OutputDir); err != nil {
+			return Result{}, err
+		}
+		if err := p.removePublishedSource(ctx, finalDir, videoPath, transcriptPath, saved); err != nil {
 			return Result{}, fmt.Errorf("delete source after existing output validation: %w", err)
 		}
 	}
 	return resultFromManifest(inputPath, finalDir, videoPath, transcriptPath, manifestPath, saved, currentOutput), nil
+}
+
+func (p Pipeline) removePublishedSource(ctx context.Context, finalDir, videoPath, transcriptPath string, saved manifest) error {
+	if err := saved.AudioVerification.ValidateSource(ctx, saved.SourcePath); err != nil {
+		return fmt.Errorf("source content changed since audio verification: %w", err)
+	}
+	// This proof binds the whole video file, including its non-audio bytes.
+	if err := saved.AudioVerification.ValidateOutput(ctx, videoPath); err != nil {
+		return fmt.Errorf("compressed output changed before deletion: %w", err)
+	}
+	if err := validateTranscript(transcriptPath, filepath.Base(finalDir), saved.ASR); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return removeSourceIfUnchanged(saved.SourcePath, saved.SourceIdentity, p.Remove)
 }
 
 func resultFromManifest(inputPath, finalDir, videoPath, transcriptPath, manifestPath string, saved manifest, output media.Probe) Result {
@@ -964,6 +1041,25 @@ func writeJSON(path string, value any) error {
 		return fmt.Errorf("write JSON: %w", err)
 	}
 	return nil
+}
+
+func replacePublishedManifest(path string, value manifest) error {
+	file, err := os.CreateTemp(filepath.Dir(path), ".manifest-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	encoder := json.NewEncoder(file)
+	encoder.SetIndent("", "  ")
+	if err := encoder.Encode(value); err != nil {
+		_ = file.Close()
+		return err
+	}
+	syncErr := file.Sync()
+	if err := errors.Join(syncErr, file.Close()); err != nil {
+		return err
+	}
+	return os.Rename(file.Name(), path)
 }
 
 func syncFile(path string) error {

@@ -24,6 +24,21 @@ func (f transcriberFunc) Transcribe(ctx context.Context, input, work string) (as
 	return f(ctx, input, work)
 }
 
+const russianScriptDiagnostics = `"decoding_language":"ru","transcript_scripts":{"cyrillic_letters":10,"latin_letters":0,"other_letters":0}`
+
+func syntheticTranscript(text string) asr.Result {
+	return asr.Result{
+		ContractVersion:  4,
+		ProfileID:        "adaptive-media-v2",
+		ValidationStatus: "transcribed",
+		Text:             text,
+		SpeechDetected:   true,
+		MetalConfirmed:   true,
+		Backend:          json.RawMessage(`{"language":"ru"}`),
+		Diagnostics:      json.RawMessage(`{` + russianScriptDiagnostics + `}`),
+	}
+}
+
 type compressorFunc func(context.Context, string, string, media.Probe, policy.Options, EncodeSettings) (Compression, error)
 
 func (f compressorFunc) Compress(ctx context.Context, input, output string, source media.Probe, options policy.Options, settings EncodeSettings) (Compression, error) {
@@ -58,6 +73,14 @@ func TestPipelineDeletesOnlyAfterValidatedPublish(t *testing.T) {
 	}
 
 	pipeline.Remove = os.Remove
+	pipeline.Config.TranscriptionLanguage = "en"
+	if _, err := pipeline.Process(context.Background(), source, options); err == nil || !strings.Contains(err.Error(), "published ASR language") {
+		t.Fatalf("retry reused a result produced under a different language policy: %v", err)
+	}
+	if _, err := os.Stat(source); err != nil {
+		t.Fatalf("retry removed the source with a different language policy: %v", err)
+	}
+	pipeline.Config.TranscriptionLanguage = "ru"
 	result, err = pipeline.Process(context.Background(), source, options)
 	if err != nil {
 		t.Fatalf("Process() retry error = %v", err)
@@ -67,6 +90,33 @@ func TestPipelineDeletesOnlyAfterValidatedPublish(t *testing.T) {
 	}
 	if result.FinalDir != finalDir {
 		t.Fatalf("FinalDir = %q, want %q", result.FinalDir, finalDir)
+	}
+}
+
+func TestPipelineRejectsWrongASRLanguageBeforePublishing(t *testing.T) {
+	cfg := testConfig(t.TempDir())
+	source := filepath.Join(cfg.AllowedInputDir, "wrong-language.mp4")
+	if err := os.MkdirAll(cfg.AllowedInputDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(source, make([]byte, 1000), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p := successfulPipeline(cfg, source, os.Remove)
+	p.Transcriber = transcriberFunc(func(context.Context, string, string) (asr.Result, error) {
+		result := syntheticTranscript("Only English words.")
+		result.Diagnostics = []byte(`{"decoding_language":"ru","transcript_scripts":{"cyrillic_letters":0,"latin_letters":16,"other_letters":0}}`)
+		return result, nil
+	})
+	_, err := p.Process(t.Context(), source, policy.Options{DeleteSource: true, AudioMode: policy.AudioPreserve})
+	if err == nil || !strings.Contains(err.Error(), "no Cyrillic") {
+		t.Fatalf("Process() = %v; want rejection of wrong script", err)
+	}
+	if _, err := os.Stat(source); err != nil {
+		t.Fatalf("source not kept: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(cfg.OutputDir, "wrong-language")); !os.IsNotExist(err) {
+		t.Fatalf("bad ASR result was published: %v", err)
 	}
 }
 
@@ -248,7 +298,7 @@ func TestPipelineChoosesASRInputForAudioMode(t *testing.T) {
 		wantMix    bool
 	}{
 		{"merge-two", policy.AudioMerge, 2, 1, true},
-		{"preserve-two", policy.AudioPreserve, 2, 2, false},
+		{"preserve-one", policy.AudioPreserve, 1, 1, false},
 		{"merge-one", policy.AudioMerge, 1, 1, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -292,7 +342,7 @@ func TestPipelineChoosesASRInputForAudioMode(t *testing.T) {
 				if input != want {
 					t.Fatalf("ASR input = %s, want %s", input, want)
 				}
-				return asr.Result{Text: "Тест.", SpeechDetected: true, MetalConfirmed: true}, nil
+				return syntheticTranscript("Тест."), nil
 			})
 			if _, err := p.Process(context.Background(), source, policy.Options{AudioMode: tc.mode}); err != nil {
 				t.Fatal(err)
@@ -322,7 +372,7 @@ func TestPipelineRetryReusesValidatedCompressionCheckpoint(t *testing.T) {
 					if transcriptions == 1 {
 						return asr.Result{}, errors.New("retryable ASR failure")
 					}
-					return asr.Result{Text: "Готово.", SpeechDetected: true, MetalConfirmed: true}, nil
+					return syntheticTranscript("Готово."), nil
 				}),
 				Compressor: compressorFunc(func(_ context.Context, _, output string, _ media.Probe, _ policy.Options, _ EncodeSettings) (Compression, error) {
 					compressions++
@@ -331,6 +381,7 @@ func TestPipelineRetryReusesValidatedCompressionCheckpoint(t *testing.T) {
 				}),
 				Probe:       fakeProbe(source),
 				VerifyAudio: fakeAudioVerifier,
+				VerifyVideo: fakeVideoVerifier,
 				Remove:      os.Remove,
 			}
 			options := policy.Options{DeleteSource: deleteOnFirstAttempt, AudioMode: policy.AudioPreserve}
@@ -384,7 +435,7 @@ func TestPipelineCompressionFinishesBeforeTranscriptionStarts(t *testing.T) {
 			if !compressed {
 				t.Fatal("transcription overlapped compression")
 			}
-			return asr.Result{Text: "Последовательно.", SpeechDetected: true, MetalConfirmed: true}, nil
+			return syntheticTranscript("Последовательно."), nil
 		}),
 		Compressor: compressorFunc(func(_ context.Context, _, output string, _ media.Probe, _ policy.Options, _ EncodeSettings) (Compression, error) {
 			compressed = true
@@ -413,7 +464,7 @@ func TestPipelineKeepsSourceWhenJobDoesNotRequestDeletion(t *testing.T) {
 	pipeline := Pipeline{
 		Config: cfg,
 		Transcriber: transcriberFunc(func(context.Context, string, string) (asr.Result, error) {
-			return asr.Result{Text: "Исходник остаётся.", SpeechDetected: true, MetalConfirmed: true}, nil
+			return syntheticTranscript("Исходник остаётся."), nil
 		}),
 		Compressor: compressorFunc(func(_ context.Context, _, output string, _ media.Probe, _ policy.Options, _ EncodeSettings) (Compression, error) {
 			return Compression{VideoMode: "copy", AudioMode: policy.AudioPreserve, SourceAudioTracks: 1, OutputAudioTracks: 1, AudioBitrateKbps: 96}, os.WriteFile(output, make([]byte, 500), 0o600)
@@ -447,6 +498,7 @@ func testConfig(dir string) config.Config {
 		FFprobeCommand:         "ffprobe",
 		TelegramHarvestRoot:    filepath.Join(dir, "telegram-harvest"),
 		TelegramHarvestCommand: "telegram-harvest",
+		TranscriptionLanguage:  config.DefaultTranscriptionLanguage,
 		MakeCommand:            "make",
 		NotifierCommand:        filepath.Join(dir, "OBS Interview Notifier.app", "Contents", "MacOS", "obs-interview-notifier"),
 		PromptCommand:          filepath.Join(dir, "OBS Interview Prompt.app", "Contents", "MacOS", "obs-interview-prompt"),
@@ -463,15 +515,20 @@ func successfulPipeline(cfg config.Config, source string, remove RemoveFunc) Pip
 	return Pipeline{
 		Config: cfg,
 		Transcriber: transcriberFunc(func(context.Context, string, string) (asr.Result, error) {
-			return asr.Result{Text: "Тестовая расшифровка.", SpeechDetected: true, MetalConfirmed: true}, nil
+			return syntheticTranscript("Тестовая расшифровка."), nil
 		}),
 		Compressor: compressorFunc(func(_ context.Context, _, output string, _ media.Probe, _ policy.Options, _ EncodeSettings) (Compression, error) {
 			return Compression{VideoMode: "copy", AudioMode: policy.AudioPreserve, SourceAudioTracks: 1, OutputAudioTracks: 1, AudioBitrateKbps: 96}, os.WriteFile(output, make([]byte, 500), 0o600)
 		}),
 		Probe:       fakeProbe(source),
 		VerifyAudio: fakeAudioVerifier,
+		VerifyVideo: fakeVideoVerifier,
 		Remove:      remove,
 	}
+}
+
+func fakeVideoVerifier(context.Context, string, string, string, media.Probe, media.Probe) error {
+	return nil
 }
 
 func fakeProbe(_ string) ProbeFunc {
@@ -639,6 +696,88 @@ func TestPipelineAudioLossKeepsSourceBeforePublicationAndTranscription(t *testin
 	}
 }
 
+func TestPipelineRequiresVerifiedVideoPlaybackForDeletionAndRecovery(t *testing.T) {
+	cfg := testConfig(t.TempDir())
+	source := filepath.Join(cfg.AllowedInputDir, "playback.mp4")
+	if err := os.MkdirAll(cfg.AllowedInputDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(source, make([]byte, 1000), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p := successfulPipeline(cfg, source, func(string) error { return errors.New("synthetic delete failure") })
+	options := policy.Options{DeleteSource: true, AudioMode: policy.AudioPreserve}
+	finalDir := filepath.Join(cfg.OutputDir, "playback")
+	manifestPath := filepath.Join(finalDir, "manifest.json")
+	transcriber := p.Transcriber
+	p.Transcriber = transcriberFunc(func(context.Context, string, string) (asr.Result, error) {
+		t.Fatal("ASR ran for a video that failed playback validation")
+		return asr.Result{}, nil
+	})
+	p.VerifyVideo = func(context.Context, string, string, string, media.Probe, media.Probe) error {
+		return errors.New("video stream truncated")
+	}
+	process := func(wantError string) {
+		t.Helper()
+		_, err := p.Process(t.Context(), source, options)
+		if wantError == "" {
+			if err != nil {
+				t.Fatal(err)
+			}
+		} else if err == nil || !strings.Contains(err.Error(), wantError) {
+			t.Fatalf("expected %q, got %v", wantError, err)
+		}
+	}
+	process("video stream truncated")
+	if _, err := os.Stat(finalDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("video that failed playback was published: %v", err)
+	}
+	p.Transcriber = transcriber
+	p.VerifyVideo = fakeVideoVerifier
+	process("synthetic delete failure")
+	p.VerifyVideo = func(_ context.Context, _, _, output string, _, _ media.Probe) error {
+		changed := make([]byte, 500)
+		changed[0] = 1
+		return os.WriteFile(output, changed, 0o600)
+	}
+	process("compressed output changed before deletion")
+	if _, err := os.Stat(source); err != nil {
+		t.Fatalf("source was not kept: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(finalDir, "recording.mp4"), make([]byte, 500), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	readManifest := func() manifest {
+		t.Helper()
+		var saved manifest
+		payload, err := os.ReadFile(manifestPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(payload, &saved); err != nil {
+			t.Fatal(err)
+		}
+		return saved
+	}
+	legacy := readManifest()
+	legacy.VideoPlaybackSHA256 = ""
+	if err := writeJSON(manifestPath, legacy); err != nil {
+		t.Fatal(err)
+	}
+	p.VerifyVideo = fakeVideoVerifier
+	p.Remove = os.Remove
+	process("")
+	saved := readManifest()
+	if saved.VideoPlaybackSHA256 == "" || saved.VideoPlaybackSHA256 != saved.AudioVerification.OutputSHA256 {
+		t.Fatal("playback proof was not committed before deletion")
+	}
+	process("") // A restart after unlink can recover from the published proof.
+	if err := writeJSON(manifestPath, legacy); err != nil {
+		t.Fatal(err)
+	}
+	process("source is absent and published video has no matching playback proof")
+}
+
 func TestPipelineRefusesDeletionWhenPublishedMediaChangesWithoutProbeChange(t *testing.T) {
 	for _, absent := range []bool{false, true} {
 		t.Run(map[bool]string{false: "source-present", true: "source-absent"}[absent], func(t *testing.T) {
@@ -782,7 +921,7 @@ func TestPipelineRefusesPublicationWhenASRStageChangesOutput(t *testing.T) {
 		if err := os.WriteFile(video, changed, 0600); err != nil {
 			return asr.Result{}, err
 		}
-		return asr.Result{Text: "Тест.", SpeechDetected: true, MetalConfirmed: true}, nil
+		return syntheticTranscript("Тест."), nil
 	})
 	if _, err := p.Process(context.Background(), source, policy.Options{AudioMode: policy.AudioPreserve}); err == nil || !strings.Contains(err.Error(), "output changed during processing") {
 		t.Fatalf("error=%v", err)

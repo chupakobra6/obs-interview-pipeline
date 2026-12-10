@@ -10,12 +10,13 @@ import (
 )
 
 const (
-	CurrentVersion             = 6
-	AppDirName                 = "obs-interview-pipeline"
-	ConfigFileName             = "config.json"
-	LaunchAgentLabel           = "com.igor.obs-interview-processor"
-	SobesTechLaunchAgentLabel  = "com.igor.sobestech-importer"
-	DefaultSobesTechSettleSecs = 15
+	CurrentVersion               = 7
+	AppDirName                   = "obs-interview-pipeline"
+	ConfigFileName               = "config.json"
+	LaunchAgentLabel             = "com.igor.obs-interview-processor"
+	SobesTechLaunchAgentLabel    = "com.igor.sobestech-importer"
+	DefaultSobesTechSettleSecs   = 15
+	DefaultTranscriptionLanguage = "ru"
 )
 
 type Config struct {
@@ -27,6 +28,7 @@ type Config struct {
 	FFprobeCommand         string `json:"ffprobe_command"`
 	TelegramHarvestRoot    string `json:"telegram_harvest_root"`
 	TelegramHarvestCommand string `json:"telegram_harvest_command"`
+	TranscriptionLanguage  string `json:"transcription_language"`
 	MakeCommand            string `json:"make_command"`
 	NotifierCommand        string `json:"notifier_command"`
 	PromptCommand          string `json:"prompt_command"`
@@ -53,6 +55,7 @@ func Default(home string) Config {
 		FFprobeCommand:         "/opt/homebrew/bin/ffprobe",
 		TelegramHarvestRoot:    harvest,
 		TelegramHarvestCommand: filepath.Join(harvest, "bin", "telegram-harvest"),
+		TranscriptionLanguage:  DefaultTranscriptionLanguage,
 		MakeCommand:            "/usr/bin/make",
 		NotifierCommand:        filepath.Join(appSupport, "OBS Interview Notifier.app", "Contents", "MacOS", "obs-interview-notifier"),
 		PromptCommand:          filepath.Join(appSupport, "OBS Interview Prompt.app", "Contents", "MacOS", "obs-interview-prompt"),
@@ -108,7 +111,7 @@ func LoadForInstall(path string, defaults Config) (Config, error) {
 		return Config{}, fmt.Errorf("decode existing config for migration: %w", err)
 	}
 	cfg.Version = CurrentVersion
-	if stored.Version < CurrentVersion {
+	if stored.Version < 6 {
 		cfg.NotifierCommand = defaults.NotifierCommand
 		cfg.PromptCommand = defaults.PromptCommand
 	}
@@ -169,6 +172,11 @@ func (c Config) SobesTechReceiptsDir() string {
 func (c Config) Validate() error {
 	if c.Version != CurrentVersion {
 		return fmt.Errorf("config version must be %d; run install to migrate it", CurrentVersion)
+	}
+	switch c.TranscriptionLanguage {
+	case "ru", "en", "auto":
+	default:
+		return fmt.Errorf("config transcription_language must be ru, en, or auto")
 	}
 	for name, value := range map[string]string{
 		"allowed_input_dir":        c.AllowedInputDir,

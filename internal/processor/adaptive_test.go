@@ -69,7 +69,7 @@ func newAdaptiveFixture(t *testing.T) *adaptiveFixture {
 	}
 	f.p.Transcriber = transcriberFunc(func(context.Context, string, string) (asr.Result, error) {
 		f.asrCalls++
-		return asr.Result{Text: "Готово.", SpeechDetected: true, MetalConfirmed: true}, nil
+		return syntheticTranscript("Готово."), nil
 	})
 	return f
 }
@@ -243,7 +243,7 @@ func TestAdaptiveAudioActualRateCheckpointAndPublishedRetryAfterUnlink(t *testin
 	}
 	f.p.Transcriber = transcriberFunc(func(context.Context, string, string) (asr.Result, error) {
 		f.asrCalls++
-		return asr.Result{Text: "Готово.", SpeechDetected: true, MetalConfirmed: true}, nil
+		return syntheticTranscript("Готово."), nil
 	})
 	f.p.Remove = func(path string) error {
 		if err := os.Remove(path); err != nil {

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"syscall"
@@ -48,8 +49,10 @@ type Status struct {
 }
 
 var (
-	ErrBusy      = errors.New("processor is busy; another process or queue worker holds the lock")
-	ErrInvalidID = errors.New("job ID must be a non-empty file basename")
+	ErrBusy            = errors.New("processor is busy; another process or queue worker holds the lock")
+	ErrInvalidID       = errors.New("job ID must be a non-empty file basename")
+	ErrReceiptConflict = errors.New("unreadable terminal job conflicts with pending work")
+	errInvalidJob      = errors.New("invalid job receipt")
 )
 
 func Enqueue(cfg config.Config, inputPath string, options policy.Options) (Job, error) {
@@ -60,23 +63,13 @@ func Enqueue(cfg config.Config, inputPath string, options policy.Options) (Job, 
 	if err != nil {
 		return Job{}, fmt.Errorf("resolve recording path: %w", err)
 	}
-	info, err := os.Stat(absPath)
+	identity, err := media.InspectFileIdentity(absPath)
 	if err != nil {
-		return Job{}, fmt.Errorf("stat recording: %w", err)
+		return Job{}, fmt.Errorf("identify recording before enqueue: %w", err)
 	}
-	if !info.Mode().IsRegular() || info.Size() <= 0 {
-		return Job{}, fmt.Errorf("recording must be a non-empty regular file")
-	}
-	hash := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%d\x00%d", absPath, info.ModTime().UnixNano(), info.Size())))
+	hash := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%d\x00%d", absPath, identity.ModifiedAtUnixNano, identity.SizeBytes)))
 	id := fmt.Sprintf("%020d-%s", time.Now().UnixNano(), hex.EncodeToString(hash[:6]))
-	job := Job{ID: id, Path: absPath, Options: options, EnqueuedAt: time.Now()}
-	if options.TranscriptOnly {
-		identity, err := media.IdentifyFile(info)
-		if err != nil {
-			return Job{}, err
-		}
-		job.Source = &identity
-	}
+	job := Job{ID: id, Path: absPath, Options: options, Source: &identity, EnqueuedAt: time.Now()}
 	if err := publishQueuedJob(cfg, job); err != nil {
 		return Job{}, err
 	}
@@ -175,16 +168,23 @@ func Read(path string) (Job, error) {
 }
 
 func readJob(path string) (Job, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return Job{}, fmt.Errorf("inspect job: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return Job{}, fmt.Errorf("%w: not a regular file", errInvalidJob)
+	}
 	payload, err := os.ReadFile(path)
 	if err != nil {
 		return Job{}, fmt.Errorf("read job: %w", err)
 	}
 	var job Job
 	if err := json.Unmarshal(payload, &job); err != nil {
-		return Job{}, fmt.Errorf("decode job: %w", err)
+		return Job{}, fmt.Errorf("%w: decode job: %w", errInvalidJob, err)
 	}
 	if strings.TrimSpace(job.ID) == "" || strings.TrimSpace(job.Path) == "" {
-		return Job{}, fmt.Errorf("job is missing id or path")
+		return Job{}, fmt.Errorf("%w: missing id or path", errInvalidJob)
 	}
 	return job, nil
 }
@@ -221,7 +221,7 @@ func readStatus(dir, id, state string) (Status, error) {
 		return Status{}, fmt.Errorf("read %s receipt: %w", state, err)
 	}
 	if job.ID != id {
-		return Status{}, fmt.Errorf("%s receipt for job %q contains ID %q", state, id, job.ID)
+		return Status{}, fmt.Errorf("%w: %s receipt for job %q contains ID %q", errInvalidJob, state, id, job.ID)
 	}
 	return Status{Status: state, Job: job}, nil
 }
@@ -230,16 +230,81 @@ func readStatus(dir, id, state string) (Status, error) {
 // was published. The worker calls it while holding the processor lock.
 func RemoveFinishedPending(cfg config.Config, queuePath string) (bool, error) {
 	id := strings.TrimSuffix(filepath.Base(queuePath), ".json")
-	if _, err := terminalStatus(cfg, id); err != nil {
+	destination, err := verifyFinishedPending(cfg, queuePath, id)
+	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return false, nil
 		}
+		if errors.Is(err, errInvalidJob) {
+			quarantined, moveErr := quarantinePending(cfg, queuePath, id)
+			if moveErr != nil {
+				return false, errors.Join(err, moveErr)
+			}
+			return false, fmt.Errorf("%w: %w; pending job quarantined at %s", ErrReceiptConflict, err, quarantined)
+		}
+		return false, err
+	}
+	if err := syncDirectory(destination); err != nil {
 		return false, err
 	}
 	if err := os.Remove(queuePath); err != nil {
 		return false, fmt.Errorf("remove finished job from queue: %w", err)
 	}
 	return true, nil
+}
+
+func verifyFinishedPending(cfg config.Config, queuePath, id string) (string, error) {
+	terminal, err := terminalStatus(cfg, id)
+	if err != nil {
+		return "", err
+	}
+	destination := cfg.FailedDir()
+	if terminal.Status == "done" {
+		destination = cfg.DoneDir()
+		if _, err := os.Lstat(filepath.Join(cfg.FailedDir(), id+".json")); err == nil {
+			return "", fmt.Errorf("%w: job %q has both done and failed receipts", errInvalidJob, id)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("inspect competing failed receipt: %w", err)
+		}
+		if terminal.Error != "" || terminal.Output == nil || terminal.Output.FinalDir == "" ||
+			terminal.Output.TranscriptPath == "" || terminal.Output.ManifestPath == "" ||
+			(terminal.Output.VideoPath == "") != terminal.Options.TranscriptOnly {
+			return "", fmt.Errorf("%w: completed job %q has no consistent output", errInvalidJob, id)
+		}
+	} else if terminal.Error == "" || terminal.Output != nil {
+		return "", fmt.Errorf("%w: failed job %q has no consistent error", errInvalidJob, id)
+	}
+	if terminal.FinishedAt.IsZero() {
+		return "", fmt.Errorf("%w: terminal job %q has no completion time", errInvalidJob, id)
+	}
+	pending, err := readJob(queuePath)
+	if err != nil {
+		return "", err
+	}
+	if pending.ID != terminal.ID || pending.Path != terminal.Path || pending.Options != terminal.Options ||
+		!reflect.DeepEqual(pending.Source, terminal.Source) || !reflect.DeepEqual(pending.SobesTech, terminal.SobesTech) {
+		return "", fmt.Errorf("%w: terminal decision differs from pending job %q", errInvalidJob, id)
+	}
+	return destination, nil
+}
+
+// A damaged terminal receipt could describe completed destructive work. Keep
+// both records for recovery rather than replaying the job or replacing the receipt.
+func quarantinePending(cfg config.Config, queuePath, id string) (string, error) {
+	root := filepath.Join(cfg.StateDir, "queue-conflicts")
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		return "", fmt.Errorf("create queue conflict root: %w", err)
+	}
+	dir, err := os.MkdirTemp(root, id+"-")
+	if err != nil {
+		return "", fmt.Errorf("create queue conflict directory: %w", err)
+	}
+	destination := filepath.Join(dir, filepath.Base(queuePath))
+	if err := os.Rename(queuePath, destination); err != nil {
+		_ = os.Remove(dir)
+		return "", fmt.Errorf("quarantine conflicting job: %w", err)
+	}
+	return destination, nil
 }
 
 func Finish(cfg config.Config, queuePath string, job Job, runErr error) error {
@@ -260,21 +325,26 @@ func Finish(cfg config.Config, queuePath string, job Job, runErr error) error {
 		return fmt.Errorf("stage job result: %w", err)
 	}
 	defer os.Remove(tempPath)
-	if err := os.Rename(tempPath, destination); err != nil {
+	if err := os.Link(tempPath, destination); err != nil {
 		return fmt.Errorf("publish job result: %w", err)
 	}
-	if job.SobesTech != nil {
-		dir, err := os.Open(destinationDir)
-		if err != nil {
-			return fmt.Errorf("open SobesTech job result directory: %w", err)
-		}
-		defer dir.Close()
-		if err := dir.Sync(); err != nil {
-			return fmt.Errorf("sync SobesTech job result directory: %w", err)
-		}
+	if err := syncDirectory(destinationDir); err != nil {
+		return err
 	}
 	if err := os.Remove(queuePath); err != nil {
 		return fmt.Errorf("remove queued job: %w", err)
+	}
+	return nil
+}
+
+func syncDirectory(path string) error {
+	dir, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("open job result directory: %w", err)
+	}
+	defer dir.Close()
+	if err := dir.Sync(); err != nil {
+		return fmt.Errorf("sync job result directory: %w", err)
 	}
 	return nil
 }

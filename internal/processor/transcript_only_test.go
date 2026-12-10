@@ -65,6 +65,7 @@ func TestTranscriptOnlyDeletionGate(t *testing.T) {
 		{"unconfirmed-without-evidence", "speech-coverage-unconfirmed", `{"source_audio_duration_seconds":4}`, "lacks diagnostics evidence"},
 		{"contradictory-evidence", "full-speech-coverage-validated", `{"source_audio_duration_seconds":4,"speech_coverage_unconfirmed":true}`, "conflicts with diagnostics"},
 		{"short-decode", "full-speech-coverage-validated", `{"source_audio_duration_seconds":1}`, "verified mix"},
+		{"wrong-script", "speech-coverage-unconfirmed", `{"source_audio_duration_seconds":4,"speech_coverage_unconfirmed":true}`, "no Cyrillic"},
 		{"retry", "full-speech-coverage-validated", `{"source_audio_duration_seconds":4}`, ""},
 		{"unconfirmed-retry", "speech-coverage-unconfirmed", `{"source_audio_duration_seconds":4,"speech_coverage_unconfirmed":true}`, ""},
 	} {
@@ -85,10 +86,18 @@ func TestTranscriptOnlyDeletionGate(t *testing.T) {
 				if test.status == "speech-coverage-unconfirmed" {
 					transcript += "\n[Есть непроверенные участки.]"
 				}
-				return asr.Result{
-					ContractVersion: 4, ProfileID: "adaptive-media-v2", ValidationStatus: test.status,
-					SpeechDetected: true, Text: transcript, Diagnostics: []byte(test.diagnostics),
-				}, nil
+				result := syntheticTranscript(transcript)
+				result.ValidationStatus = test.status
+				languageDiagnostics := russianScriptDiagnostics
+				if test.status == asr.HarvestValidationUnconfirmed {
+					languageDiagnostics += `,"grounded_transcript_scripts":{"cyrillic_letters":10,"latin_letters":0,"other_letters":0}`
+				}
+				if test.name == "wrong-script" {
+					result.Text = "[Есть непроверенные участки.]\nOnly English words."
+					languageDiagnostics = `"decoding_language":"ru","transcript_scripts":{"cyrillic_letters":0,"latin_letters":16,"other_letters":0}`
+				}
+				result.Diagnostics = []byte(strings.TrimSuffix(test.diagnostics, "}") + "," + languageDiagnostics + "}")
+				return result, nil
 			})
 			output := filepath.Join(cfg.OutputDir, test.name)
 			refuseDelete := errors.New("simulated source removal error")
@@ -140,6 +149,15 @@ func TestTranscriptOnlyDeletionGate(t *testing.T) {
 			if err := os.WriteFile(transcript, saved, 0o600); err != nil {
 				t.Fatal(err)
 			}
+			// A policy change must not let an old publication authorize a new move to Trash.
+			pipeline.Config.TranscriptionLanguage = "en"
+			if _, err := pipeline.Process(ctx, source, options); err == nil || !strings.Contains(err.Error(), "published ASR language") {
+				t.Fatalf("retry accepted a transcript under a different language policy: %v", err)
+			}
+			if _, err := os.Stat(source); err != nil {
+				t.Fatalf("retry deleted original with a different language policy: %v", err)
+			}
+			pipeline.Config.TranscriptionLanguage = "ru"
 			original, err := os.Stat(source)
 			if err != nil {
 				t.Fatal(err)
