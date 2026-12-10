@@ -278,6 +278,7 @@ type manifest struct {
 	SourceProbe         media.Probe             `json:"source_probe"`
 	OutputProbe         media.Probe             `json:"output_probe"`
 	ASR                 asr.Result              `json:"asr"`
+	TranscriptFormat    string                  `json:"transcript_format,omitempty"`
 	Compression         Compression             `json:"compression"`
 	AudioVerification   media.AudioVerification `json:"audio_verification"`
 	VideoPlaybackSHA256 string                  `json:"video_playback_sha256,omitempty"`
@@ -445,8 +446,12 @@ func (p Pipeline) ProcessWithSource(ctx context.Context, inputPath string, optio
 	if err := asrResult.ValidateLanguage(p.Config.TranscriptionLanguage); err != nil {
 		return Result{}, fmt.Errorf("validate ASR language; source kept: %w", err)
 	}
-	if err := writeTranscript(tempTranscript, stem, asrResult); err != nil {
+	transcript, _, err := cleanTranscript(asrResult)
+	if err != nil {
 		return Result{}, err
+	}
+	if err := os.WriteFile(tempTranscript, transcript, 0o600); err != nil {
+		return Result{}, fmt.Errorf("write transcript: %w", err)
 	}
 	completedAt := time.Now()
 	manifestValue := manifest{
@@ -456,6 +461,7 @@ func (p Pipeline) ProcessWithSource(ctx context.Context, inputPath string, optio
 		SourceProbe:       sourceProbe,
 		OutputProbe:       outputProbe,
 		ASR:               asrResult,
+		TranscriptFormat:  speechOnlyTranscriptFormat,
 		Compression:       compression,
 		AudioVerification: audioVerification,
 		Options:           options,
@@ -924,7 +930,7 @@ func (p Pipeline) VerifyPublishedCompression(ctx context.Context, inputPath, fin
 	if err := saved.AudioVerification.ValidateOutput(ctx, videoPath); err != nil {
 		return Result{}, err
 	}
-	if err := validateTranscript(transcriptPath, filepath.Base(finalDir), saved.ASR); err != nil {
+	if err := validateTranscript(transcriptPath, filepath.Base(finalDir), saved.TranscriptFormat, saved.ASR); err != nil {
 		return Result{}, err
 	}
 	for _, path := range []string{videoPath, transcriptPath, manifestPath} {
@@ -973,7 +979,7 @@ func (p Pipeline) readPublishedCompression(ctx context.Context, inputPath, final
 	if edge != nil && (legacy || saved.Compression.VideoMode != "transcode" || saved.VideoPlaybackSHA256 == "" || saved.VideoPlaybackSHA256 != saved.AudioVerification.OutputSHA256) {
 		return manifest{}, media.Probe{}, fmt.Errorf("existing trimmed video has no matching playback proof")
 	}
-	if err := validateTranscript(transcriptPath, filepath.Base(finalDir), saved.ASR); err != nil {
+	if err := validateTranscript(transcriptPath, filepath.Base(finalDir), saved.TranscriptFormat, saved.ASR); err != nil {
 		return manifest{}, media.Probe{}, err
 	}
 	if err := saved.ASR.ValidateLanguage(p.Config.TranscriptionLanguage); err != nil {
@@ -1077,7 +1083,7 @@ func (p Pipeline) removePublishedSource(ctx context.Context, finalDir, videoPath
 	if err := saved.AudioVerification.ValidateOutput(ctx, videoPath); err != nil {
 		return fmt.Errorf("compressed output changed before deletion: %w", err)
 	}
-	if err := validateTranscript(transcriptPath, filepath.Base(finalDir), saved.ASR); err != nil {
+	if err := validateTranscript(transcriptPath, filepath.Base(finalDir), saved.TranscriptFormat, saved.ASR); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
@@ -1151,46 +1157,6 @@ func (p Pipeline) resolveInputPath(path string) (string, error) {
 		return "", fmt.Errorf("unsupported recording extension %q", filepath.Ext(resolved))
 	}
 	return resolved, nil
-}
-
-func writeTranscript(path, title string, result asr.Result) error {
-	payload, err := transcriptPayload(title, result)
-	if err != nil {
-		return err
-	}
-	if err := os.WriteFile(path, payload, 0o600); err != nil {
-		return fmt.Errorf("write transcript: %w", err)
-	}
-	return nil
-}
-
-func validateTranscript(path, title string, result asr.Result) error {
-	want, err := transcriptPayload(title, result)
-	if err != nil {
-		return err
-	}
-	got, err := os.ReadFile(path)
-	if err != nil {
-		return fmt.Errorf("read existing transcript: %w", err)
-	}
-	if !bytes.Equal(got, want) {
-		return fmt.Errorf("existing transcript differs from its manifest")
-	}
-	return nil
-}
-
-func transcriptPayload(title string, result asr.Result) ([]byte, error) {
-	text := strings.TrimSpace(result.Text)
-	if !result.SpeechDetected {
-		text = "_Речь не обнаружена._"
-	} else if text == "" {
-		return nil, fmt.Errorf("ASR reported speech but returned an empty transcript")
-	}
-	return []byte(transcriptHeader(title) + text + "\n"), nil
-}
-
-func transcriptHeader(title string) string {
-	return "# Расшифровка: " + title + "\n\n"
 }
 
 func writeJSON(path string, value any) error {

@@ -1,7 +1,6 @@
 package processor
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -39,6 +38,8 @@ type transcriptManifest struct {
 	TranscriptionSkipped string                  `json:"transcription_skipped,omitempty"`
 	AudioVerification    media.AudioVerification `json:"audio_verification"`
 	ASR                  asr.Result              `json:"asr"`
+	TranscriptFormat     string                  `json:"transcript_format,omitempty"`
+	CoverageNotes        []string                `json:"coverage_notes,omitempty"`
 	TranscriptSHA256     string                  `json:"transcript_sha256"`
 	Options              policy.Options          `json:"options"`
 	CompletedAt          time.Time               `json:"completed_at"`
@@ -86,6 +87,7 @@ func (p Pipeline) processWithoutVideo(ctx context.Context, input, finalDir strin
 	saved := transcriptManifest{
 		Version: transcriptManifestVersion, SourcePath: input, SourceIdentity: identity,
 		SourceAudioTracks: source.AudioCount(), Options: options,
+		TranscriptFormat: speechOnlyTranscriptFormat,
 	}
 	if options.FrameIntervalSeconds != 0 {
 		framesDir := filepath.Join(tempDir, framesDirName)
@@ -106,9 +108,12 @@ func (p Pipeline) processWithoutVideo(ctx context.Context, input, finalDir strin
 	} else if err := p.transcribeWithoutVideo(ctx, input, filepath.Join(tempDir, "work"), sourceHash, source, &saved); err != nil {
 		return Result{}, err
 	}
-	payload, err := saved.transcriptPayload(filepath.Base(finalDir))
-	if err != nil {
-		return Result{}, err
+	payload := []byte(saved.skipNote())
+	if saved.TranscriptionSkipped == "" {
+		payload, saved.CoverageNotes, err = cleanTranscript(saved.ASR)
+		if err != nil {
+			return Result{}, err
+		}
 	}
 	transcriptPath := filepath.Join(tempDir, "transcript.md")
 	if err := os.WriteFile(transcriptPath, payload, 0o600); err != nil {
@@ -313,17 +318,14 @@ func (p Pipeline) finishWithoutVideo(ctx context.Context, input, finalDir string
 	}, nil
 }
 
-func (m transcriptManifest) transcriptPayload(title string) ([]byte, error) {
-	var note string
+func (m transcriptManifest) skipNote() string {
 	switch m.TranscriptionSkipped {
 	case noAudioTracks:
-		note = "_В записи нет аудиодорожек._"
+		return "_В записи нет аудиодорожек._\n"
 	case digitalSilence:
-		note = "_Аудиодорожки содержат только цифровую тишину._"
-	default:
-		return transcriptPayload(title, m.ASR)
+		return "_Аудиодорожки содержат только цифровую тишину._\n"
 	}
-	return []byte(transcriptHeader(title) + note + "\n"), nil
+	return ""
 }
 
 func (m transcriptManifest) verifySource(ctx context.Context, path string) error {
@@ -356,9 +358,20 @@ func (p Pipeline) verifyTranscriptPackage(ctx context.Context, dir, title string
 	if err != nil {
 		return 0, err
 	}
-	body, ok := strings.CutPrefix(string(payload), transcriptHeader(title))
-	if !ok {
-		return 0, fmt.Errorf("invalid published transcript; source kept")
+	body := string(payload)
+	switch saved.TranscriptFormat {
+	case "":
+		var ok bool
+		body, ok = strings.CutPrefix(body, transcriptHeader(title))
+		if !ok {
+			return 0, fmt.Errorf("invalid published transcript; source kept")
+		}
+	case speechOnlyTranscriptFormat:
+		if len(saved.CoverageNotes) != 0 && (saved.TranscriptionSkipped != "" || saved.ASR.ValidationStatus != asr.HarvestValidationUnconfirmed) {
+			return 0, fmt.Errorf("published coverage notes conflict with ASR status; source kept")
+		}
+	default:
+		return 0, fmt.Errorf("unsupported transcript format %q; source kept", saved.TranscriptFormat)
 	}
 	switch saved.TranscriptionSkipped {
 	case "":
@@ -373,6 +386,11 @@ func (p Pipeline) verifyTranscriptPackage(ctx context.Context, dir, title string
 		if err := saved.ASR.ValidateLanguage(p.Config.TranscriptionLanguage); err != nil {
 			return 0, fmt.Errorf("validate published ASR language; source kept: %w", err)
 		}
+		if saved.TranscriptFormat == speechOnlyTranscriptFormat && saved.ASR.ValidationStatus == asr.HarvestValidationUnconfirmed {
+			if err := verifyCoverageTranscript(saved.ASR.Text); err != nil {
+				return 0, err
+			}
+		}
 	case noAudioTracks, digitalSilence:
 		if saved.ASR.SpeechDetected || saved.ASR.Text != "" {
 			return 0, fmt.Errorf("transcription skip conflicts with published ASR; source kept")
@@ -384,8 +402,7 @@ func (p Pipeline) verifyTranscriptPackage(ctx context.Context, dir, title string
 		} else if err := saved.AudioVerification.ValidateSilentTranscriptionMix(saved.SourceAudioTracks); err != nil {
 			return 0, err
 		}
-		want, _ := saved.transcriptPayload(title)
-		if !bytes.Equal(payload, want) {
+		if body != saved.skipNote() {
 			return 0, fmt.Errorf("transcript does not match the skip reason; source kept")
 		}
 	default:

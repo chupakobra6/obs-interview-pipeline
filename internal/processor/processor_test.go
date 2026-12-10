@@ -154,6 +154,30 @@ func TestPipelineRetryAcceptsAlreadyDeletedSourceAfterValidatedPublish(t *testin
 	if result.SourceBytes != 1000 || result.OutputBytes != 500 {
 		t.Fatalf("retry result sizes = %d -> %d", result.SourceBytes, result.OutputBytes)
 	}
+	transcript, err := os.ReadFile(result.TranscriptPath)
+	if err != nil || string(transcript) != strings.TrimSpace(result.ASR.Text)+"\n" {
+		t.Fatalf("unexpected speech-only transcript %q: %v", transcript, err)
+	}
+	payload, err := os.ReadFile(result.ManifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved manifest
+	if err := json.Unmarshal(payload, &saved); err != nil {
+		t.Fatal(err)
+	}
+	// Match a v5 result published before transcript_format was introduced.
+	saved.TranscriptFormat = ""
+	if err := writeJSON(result.ManifestPath, saved); err != nil {
+		t.Fatal(err)
+	}
+	legacyTranscript := transcriptHeader("already-deleted") + string(transcript)
+	if err := os.WriteFile(result.TranscriptPath, []byte(legacyTranscript), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pipeline.Process(context.Background(), source, options); err != nil {
+		t.Fatalf("retry rejected verified v5 legacy transcript: %v", err)
+	}
 }
 
 func TestPipelineRetryRejectsChangedSourceIdentity(t *testing.T) {

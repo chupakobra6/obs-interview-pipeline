@@ -2,7 +2,10 @@ package processor
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -36,13 +39,13 @@ func TestFramesAndTranscriptPublicationAndRetry(t *testing.T) {
 			"-f", "lavfi", "-i", "sine=f=430:r=48000:d=1",
 			"-f", "lavfi", "-i", "sine=f=980:r=48000:d=4",
 			"-map", "0:v", "-map", "1:a", "-map", "2:a",
-		}, wantText: "Проверка двух дорожек."},
-		{name: "video-only", wantText: "нет аудиодорожек"},
+		}, wantText: "Проверка двух дорожек.\n"},
+		{name: "video-only", wantText: "_В записи нет аудиодорожек._\n"},
 		{name: "silence", audio: []string{
 			"-f", "lavfi", "-i", "anullsrc=r=44100:d=4",
 			"-f", "lavfi", "-i", "anullsrc=r=48000:d=3",
 			"-map", "0:v", "-map", "1:a", "-map", "2:a",
-		}, wantText: "цифровую тишину"},
+		}, wantText: "_Аудиодорожки содержат только цифровую тишину._\n"},
 		{name: "quiet", audio: []string{"-f", "lavfi", "-i", "sine=f=430:r=48000:d=4,volume=0.001", "-map", "0:v", "-map", "1:a"}, wantError: "nonzero samples"},
 		{name: "short-native-decode", audio: []string{"-f", "lavfi", "-i", "anullsrc=r=48000:d=4", "-map", "0:v", "-map", "1:a"},
 			shortDecode: true, wantError: "could not confirm complete native-channel decode"},
@@ -132,8 +135,9 @@ esac
 				entries[1].Name() != "manifest.json" || entries[2].Name() != "transcript.md" {
 				t.Fatalf("unexpected published files: %v, %v", entries, err)
 			}
-			body, err := os.ReadFile(filepath.Join(output, "transcript.md"))
-			if err != nil || !strings.Contains(string(body), test.wantText) {
+			transcriptPath := filepath.Join(output, "transcript.md")
+			body, err := os.ReadFile(transcriptPath)
+			if err != nil || string(body) != test.wantText {
 				t.Fatalf("transcript %q: %v", body, err)
 			}
 			wantCalls := 0
@@ -153,6 +157,27 @@ esac
 			}
 			if err := os.WriteFile(frame, picture, 0o600); err != nil {
 				t.Fatal(err)
+			}
+			if test.name == "video-only" {
+				// Retry a verified package published before speech-only formatting.
+				manifestPath := filepath.Join(output, "manifest.json")
+				payload, err := os.ReadFile(manifestPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var saved transcriptManifest
+				if err := json.Unmarshal(payload, &saved); err != nil {
+					t.Fatal(err)
+				}
+				legacyBody := []byte(transcriptHeader("recording") + test.wantText)
+				saved.TranscriptFormat = ""
+				saved.TranscriptSHA256 = fmt.Sprintf("%x", sha256.Sum256(legacyBody))
+				if err := os.WriteFile(transcriptPath, legacyBody, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := writeJSON(manifestPath, saved); err != nil {
+					t.Fatal(err)
+				}
 			}
 			trashPath := filepath.Join(dir, "restorable.mov")
 			pipeline.Trash = func(_ context.Context, path string) error { return os.Rename(path, trashPath) }

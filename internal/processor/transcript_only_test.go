@@ -2,7 +2,10 @@ package processor
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -54,6 +57,9 @@ func TestTranscriptOnlyDeletionGate(t *testing.T) {
 	cfg.FFmpegCommand, cfg.FFprobeCommand = ffmpeg, ffprobe
 	options := policy.Options{TranscriptOnly: true, DeleteSource: true}
 	ctx := context.Background()
+	const speech = "Проверка начала, середины и конца."
+	const note = "[00:00:00.500–00:00:01.000] Обнаружена продолжительная речь, но распознано слишком мало слов для этого интервала."
+	const annotatedSpeech = harvestCoverageHeading + "\n\n" + note + "\n" + speech
 
 	for _, test := range []struct {
 		name        string
@@ -68,6 +74,7 @@ func TestTranscriptOnlyDeletionGate(t *testing.T) {
 		{"wrong-script", "speech-coverage-unconfirmed", `{"source_audio_duration_seconds":4,"speech_coverage_unconfirmed":true}`, "no Cyrillic"},
 		{"retry", "full-speech-coverage-validated", `{"source_audio_duration_seconds":4}`, ""},
 		{"unconfirmed-retry", "speech-coverage-unconfirmed", `{"source_audio_duration_seconds":4,"speech_coverage_unconfirmed":true}`, ""},
+		{"legacy-retry", "speech-coverage-unconfirmed", `{"source_audio_duration_seconds":4,"speech_coverage_unconfirmed":true}`, ""},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			source := filepath.Join(input, test.name+".mp4")
@@ -82,19 +89,16 @@ func TestTranscriptOnlyDeletionGate(t *testing.T) {
 				if filepath.Ext(mix) != ".flac" {
 					t.Fatalf("ASR did not receive the verified lossless mix: %s", mix)
 				}
-				transcript := "Проверка начала, середины и конца."
-				if test.status == "speech-coverage-unconfirmed" {
-					transcript += "\n[Есть непроверенные участки.]"
-				}
-				result := syntheticTranscript(transcript)
+				result := syntheticTranscript(speech)
 				result.ValidationStatus = test.status
 				languageDiagnostics := russianScriptDiagnostics
 				if test.status == asr.HarvestValidationUnconfirmed {
-					languageDiagnostics += `,"grounded_transcript_scripts":{"cyrillic_letters":10,"latin_letters":0,"other_letters":0}`
+					result.Text = annotatedSpeech
+					languageDiagnostics = `"decoding_language":"ru","transcript_scripts":{"cyrillic_letters":28,"latin_letters":0,"other_letters":0},"grounded_transcript_scripts":{"cyrillic_letters":10,"latin_letters":0,"other_letters":0}`
 				}
 				if test.name == "wrong-script" {
-					result.Text = "[Есть непроверенные участки.]\nOnly English words."
-					languageDiagnostics = `"decoding_language":"ru","transcript_scripts":{"cyrillic_letters":0,"latin_letters":16,"other_letters":0}`
+					result.Text = harvestCoverageHeading + "\n\n" + note + "\nOnly English words."
+					languageDiagnostics = `"decoding_language":"ru","transcript_scripts":{"cyrillic_letters":0,"latin_letters":16,"other_letters":0},"grounded_transcript_scripts":{"cyrillic_letters":0,"latin_letters":16,"other_letters":0}`
 				}
 				result.Diagnostics = []byte(strings.TrimSuffix(test.diagnostics, "}") + "," + languageDiagnostics + "}")
 				return result, nil
@@ -132,8 +136,38 @@ func TestTranscriptOnlyDeletionGate(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if test.status == "speech-coverage-unconfirmed" && !strings.Contains(string(saved), "[Есть непроверенные участки.]") {
-				t.Fatalf("uncertainty annotation was not published: %s", saved)
+			want := speech + "\n"
+			if test.status == asr.HarvestValidationUnconfirmed {
+				want = "[00:00:00.500] " + want
+			}
+			if string(saved) != want {
+				t.Fatalf("transcript = %q, want %q", saved, want)
+			}
+			manifestPath := filepath.Join(output, "manifest.json")
+			evidence, err := os.ReadFile(manifestPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var proof transcriptManifest
+			if err := json.Unmarshal(evidence, &proof); err != nil {
+				t.Fatal(err)
+			}
+			if proof.TranscriptFormat != speechOnlyTranscriptFormat || proof.ASR.ValidationStatus != test.status || proof.ASR.Text != "" {
+				t.Fatalf("invalid persisted ASR evidence: %+v", proof.ASR)
+			}
+			if test.status == asr.HarvestValidationUnconfirmed {
+				if len(proof.CoverageNotes) != 1 || proof.CoverageNotes[0] != note {
+					t.Fatalf("uncertainty annotation missing from manifest: %v", proof.CoverageNotes)
+				}
+			}
+			if test.name == "legacy-retry" {
+				saved = []byte(transcriptHeader(test.name) + annotatedSpeech + "\n")
+				proof.TranscriptSHA256 = fmt.Sprintf("%x", sha256.Sum256(saved))
+				proof.TranscriptFormat = ""
+				proof.CoverageNotes = nil
+				if err := writeJSON(manifestPath, proof); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if err := os.WriteFile(transcript, []byte("damaged"), 0o600); err != nil {
 				t.Fatal(err)
@@ -179,7 +213,7 @@ func TestTranscriptOnlyDeletionGate(t *testing.T) {
 			}
 			replaceContent(recordingBytes)
 			result, err := pipeline.Process(ctx, source, options)
-			if err != nil || result.VideoPath != "" || result.AudioVerification.SourceTracks != 2 || calls != 1 {
+			if err != nil || result.VideoPath != "" || result.AudioVerification.SourceTracks != 2 || calls != 1 || result.ASR.ValidationStatus != test.status {
 				t.Fatalf("retry did not finish using the published proof: result=%+v calls=%d err=%v", result, calls, err)
 			}
 			if _, err := os.Stat(source); !os.IsNotExist(err) {
