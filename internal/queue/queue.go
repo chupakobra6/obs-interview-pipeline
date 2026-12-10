@@ -197,6 +197,11 @@ func Lookup(cfg config.Config, id string) (Status, error) {
 	// queue entry, so a transition cannot look like a missing job.
 	queued, queueErr := readStatus(cfg.QueueDir(), id, "queued")
 	terminal, err := terminalStatus(cfg, id)
+	if err == nil && queueErr == nil {
+		if err := validateTerminalDecision(terminal.Job, queued.Job); err != nil {
+			return Status{}, err
+		}
+	}
 	if !errors.Is(err, os.ErrNotExist) {
 		return terminal, err
 	}
@@ -207,11 +212,56 @@ func Lookup(cfg config.Config, id string) (Status, error) {
 }
 
 func terminalStatus(cfg config.Config, id string) (Status, error) {
-	done, err := readStatus(cfg.DoneDir(), id, "done")
-	if !errors.Is(err, os.ErrNotExist) {
-		return done, err
+	terminal, err := readStatus(cfg.DoneDir(), id, "done")
+	if errors.Is(err, os.ErrNotExist) {
+		terminal, err = readStatus(cfg.FailedDir(), id, "failed")
+	} else if err == nil {
+		if _, conflictErr := os.Lstat(filepath.Join(cfg.FailedDir(), id+".json")); conflictErr == nil {
+			return Status{}, fmt.Errorf("%w: job %q has both done and failed receipts", errInvalidJob, id)
+		} else if !errors.Is(conflictErr, os.ErrNotExist) {
+			return Status{}, fmt.Errorf("inspect competing failed receipt: %w", conflictErr)
+		}
 	}
-	return readStatus(cfg.FailedDir(), id, "failed")
+	if err != nil {
+		return Status{}, err
+	}
+	if err := validateTerminalReceipt(terminal); err != nil {
+		return Status{}, err
+	}
+	return terminal, nil
+}
+
+func validateTerminalReceipt(terminal Status) error {
+	if terminal.FinishedAt.IsZero() {
+		return fmt.Errorf("%w: terminal job %q has no completion time", errInvalidJob, terminal.ID)
+	}
+	if terminal.Status == "failed" {
+		if strings.TrimSpace(terminal.Error) == "" || terminal.Output != nil {
+			return fmt.Errorf("%w: failed job %q has no consistent error", errInvalidJob, terminal.ID)
+		}
+		return nil
+	}
+	if terminal.Error != "" {
+		return fmt.Errorf("%w: completed job %q contains an error", errInvalidJob, terminal.ID)
+	}
+	if terminal.Output == nil {
+		// Before outputs and source identities were recorded, a successful
+		// receipt had only the scheduling decision and completion time.
+		legacyOptions := terminal.Options == (policy.Options{}) || terminal.Options.Validate() == nil
+		if terminal.Source == nil && terminal.SobesTech == nil && !terminal.Options.TranscriptOnly &&
+			!terminal.EnqueuedAt.IsZero() && legacyOptions {
+			return nil
+		}
+		return fmt.Errorf("%w: completed job %q has no output", errInvalidJob, terminal.ID)
+	}
+	if terminal.Options.Validate() != nil ||
+		((terminal.Options.TranscriptOnly || terminal.SobesTech != nil) && terminal.Source == nil) ||
+		strings.TrimSpace(terminal.Output.FinalDir) == "" || strings.TrimSpace(terminal.Output.TranscriptPath) == "" ||
+		strings.TrimSpace(terminal.Output.ManifestPath) == "" ||
+		(strings.TrimSpace(terminal.Output.VideoPath) == "") != terminal.Options.TranscriptOnly {
+		return fmt.Errorf("%w: completed job %q has no consistent output", errInvalidJob, terminal.ID)
+	}
+	return nil
 }
 
 func readStatus(dir, id, state string) (Status, error) {
@@ -261,31 +311,26 @@ func verifyFinishedPending(cfg config.Config, queuePath, id string) (string, err
 	destination := cfg.FailedDir()
 	if terminal.Status == "done" {
 		destination = cfg.DoneDir()
-		if _, err := os.Lstat(filepath.Join(cfg.FailedDir(), id+".json")); err == nil {
-			return "", fmt.Errorf("%w: job %q has both done and failed receipts", errInvalidJob, id)
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return "", fmt.Errorf("inspect competing failed receipt: %w", err)
+		if terminal.Output == nil {
+			return "", fmt.Errorf("%w: completed legacy job %q has no output proof to reconcile pending work", errInvalidJob, id)
 		}
-		if terminal.Error != "" || terminal.Output == nil || terminal.Output.FinalDir == "" ||
-			terminal.Output.TranscriptPath == "" || terminal.Output.ManifestPath == "" ||
-			(terminal.Output.VideoPath == "") != terminal.Options.TranscriptOnly {
-			return "", fmt.Errorf("%w: completed job %q has no consistent output", errInvalidJob, id)
-		}
-	} else if terminal.Error == "" || terminal.Output != nil {
-		return "", fmt.Errorf("%w: failed job %q has no consistent error", errInvalidJob, id)
-	}
-	if terminal.FinishedAt.IsZero() {
-		return "", fmt.Errorf("%w: terminal job %q has no completion time", errInvalidJob, id)
 	}
 	pending, err := readJob(queuePath)
 	if err != nil {
 		return "", err
 	}
-	if pending.ID != terminal.ID || pending.Path != terminal.Path || pending.Options != terminal.Options ||
-		!reflect.DeepEqual(pending.Source, terminal.Source) || !reflect.DeepEqual(pending.SobesTech, terminal.SobesTech) {
-		return "", fmt.Errorf("%w: terminal decision differs from pending job %q", errInvalidJob, id)
+	if err := validateTerminalDecision(terminal.Job, pending); err != nil {
+		return "", err
 	}
 	return destination, nil
+}
+
+func validateTerminalDecision(terminal, pending Job) error {
+	if pending.ID != terminal.ID || pending.Path != terminal.Path || pending.Options != terminal.Options ||
+		!reflect.DeepEqual(pending.Source, terminal.Source) || !reflect.DeepEqual(pending.SobesTech, terminal.SobesTech) {
+		return fmt.Errorf("%w: terminal decision differs from pending job %q", errInvalidJob, terminal.ID)
+	}
+	return nil
 }
 
 // A damaged terminal receipt could describe completed destructive work. Keep

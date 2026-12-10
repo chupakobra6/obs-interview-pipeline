@@ -4,10 +4,12 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/chupakobra6/obs-interview-pipeline/internal/config"
+	"github.com/chupakobra6/obs-interview-pipeline/internal/media"
 	"github.com/chupakobra6/obs-interview-pipeline/internal/policy"
 )
 
@@ -81,6 +83,68 @@ func TestLookupLegacyRejectedJob(t *testing.T) {
 	}
 }
 
+func TestLookupValidatesTerminalReceiptsWithoutRewritingHistory(t *testing.T) {
+	old := Job{ID: "job", Path: "/tmp/recording.mp4", EnqueuedAt: time.Unix(1, 0), FinishedAt: time.Unix(2, 0)}
+	modern := old
+	modern.Source = &media.FileIdentity{SizeBytes: 16}
+	modern.Options.AudioMode = policy.AudioPreserve
+	modern.Output = &Output{FinalDir: "/tmp/result", VideoPath: "recording.mp4", TranscriptPath: "transcript.md", ManifestPath: "manifest.json"}
+	rejected := old
+	rejected.Error = "could not process recording"
+	for _, row := range []struct {
+		name       string
+		done       *Job
+		failed     *Job
+		wantStatus string
+		wantError  string
+	}{
+		{name: "old done without output or options", done: &old, wantStatus: "done"},
+		{name: "old failed", failed: &rejected, wantStatus: "failed"},
+		{name: "valid done with output", done: &modern, wantStatus: "done"},
+		{name: "done and failed", done: &modern, failed: &rejected, wantError: "both done and failed"},
+		{name: "false success with error", done: &rejected, wantError: "contains an error"},
+		{name: "readable but incomplete done", done: &Job{ID: old.ID, Path: old.Path}, wantError: "no completion time"},
+		{name: "new done with missing output", done: &Job{
+			ID: modern.ID, Path: modern.Path, EnqueuedAt: modern.EnqueuedAt, FinishedAt: modern.FinishedAt,
+			Options: modern.Options, Source: modern.Source,
+		}, wantError: "no output"},
+		{name: "done with incomplete output paths", done: &Job{
+			ID: modern.ID, Path: modern.Path, EnqueuedAt: modern.EnqueuedAt, FinishedAt: modern.FinishedAt,
+			Options: modern.Options, Source: modern.Source, Output: &Output{FinalDir: "/tmp/result"},
+		}, wantError: "no consistent output"},
+		{name: "failed without an error", failed: &old, wantError: "no consistent error"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			cfg := config.Config{StateDir: t.TempDir()}
+			for dir, job := range map[string]*Job{cfg.DoneDir(): row.done, cfg.FailedDir(): row.failed} {
+				if job == nil {
+					continue
+				}
+				if err := os.MkdirAll(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				prepared, err := stageJSON(dir, job)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Rename(prepared, filepath.Join(dir, job.ID+".json")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			status, err := Lookup(cfg, old.ID)
+			if row.wantError != "" {
+				if !errors.Is(err, errInvalidJob) || !strings.Contains(err.Error(), row.wantError) || status.Status != "" {
+					t.Fatalf("Lookup() = %+v, %v, want invalid receipt: %q", status, err, row.wantError)
+				}
+				return
+			}
+			if err != nil || status.Status != row.wantStatus {
+				t.Fatalf("Lookup() = %+v, %v, want %q", status, err, row.wantStatus)
+			}
+		})
+	}
+}
+
 func TestConflictingTerminalDecisionDoesNotConsumePendingJob(t *testing.T) {
 	dir := t.TempDir()
 	cfg := config.Config{StateDir: filepath.Join(dir, "state")}
@@ -106,6 +170,9 @@ func TestConflictingTerminalDecisionDoesNotConsumePendingJob(t *testing.T) {
 	name := queued.ID + ".json"
 	if err := os.Rename(staged, filepath.Join(cfg.DoneDir(), name)); err != nil {
 		t.Fatal(err)
+	}
+	if status, err := Lookup(cfg, queued.ID); !errors.Is(err, errInvalidJob) || status.Status != "" {
+		t.Fatalf("lookup presented a conflicting decision as complete: %+v, %v", status, err)
 	}
 	if _, err := RemoveFinishedPending(cfg, filepath.Join(cfg.QueueDir(), name)); !errors.Is(err, ErrReceiptConflict) {
 		t.Fatalf("expected a terminal decision conflict: %v", err)
