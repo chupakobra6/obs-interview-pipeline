@@ -15,6 +15,10 @@ import (
 // VerifyVideoPlayback decodes the output video alone. If the source format
 // omits video stream duration, decode its video alone as the reference too.
 func VerifyVideoPlayback(ctx context.Context, ffmpeg, sourcePath, outputPath string, source, output Probe) error {
+	return verifyVideoPlayback(ctx, ffmpeg, sourcePath, outputPath, source, output, 0)
+}
+
+func verifyVideoPlayback(ctx context.Context, ffmpeg, sourcePath, outputPath string, source, output Probe, expectedFrames int64) error {
 	sourceVideo, hasSource := source.Video()
 	outputVideo, hasOutput := output.Video()
 	sourceDuration, _ := strconv.ParseFloat(sourceVideo.Duration, 64)
@@ -45,6 +49,9 @@ func VerifyVideoPlayback(ctx context.Context, ffmpeg, sourcePath, outputPath str
 	decodedDuration, frames, err := decodeVideo(ctx, ffmpeg, outputPath)
 	if err != nil {
 		return fmt.Errorf("verify compressed video playback: %w", err)
+	}
+	if expectedFrames > 0 && frames != expectedFrames {
+		return fmt.Errorf("decoded %d video frames, want all %d retained source frames", frames, expectedFrames)
 	}
 	if math.Abs(float64(frames)-outputDuration*fps) > 2 || math.Abs(decodedDuration-outputDuration) > tolerance || math.Abs(decodedDuration-sourceDuration) > tolerance {
 		return fmt.Errorf("decoded video ended at %.3fs after %d frames, expected %.3fs with %.0f frames", decodedDuration, frames, outputDuration, outputDuration*fps)

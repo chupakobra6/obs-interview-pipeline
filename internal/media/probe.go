@@ -26,19 +26,25 @@ type Stream struct {
 }
 
 type Format struct {
-	Duration string `json:"duration"`
-	Size     string `json:"size"`
+	Duration  string `json:"duration"`
+	Size      string `json:"size"`
+	StartTime string `json:"start_time,omitempty"`
+}
+
+type Chapter struct {
+	ID int64 `json:"id"`
 }
 
 type Probe struct {
-	Streams []Stream `json:"streams"`
-	Format  Format   `json:"format"`
+	Streams  []Stream  `json:"streams"`
+	Format   Format    `json:"format"`
+	Chapters []Chapter `json:"chapters,omitempty"`
 }
 
 func Inspect(ctx context.Context, ffprobeCommand, path string) (Probe, error) {
 	args := []string{
 		"-v", "error",
-		"-show_entries", "format=duration,size:stream=index,codec_type,codec_name,width,height,avg_frame_rate,bit_rate,channels,duration,start_time",
+		"-show_entries", "format=duration,size,start_time:stream=index,codec_type,codec_name,width,height,avg_frame_rate,bit_rate,channels,duration,start_time:chapter=id",
 		"-of", "json",
 		path,
 	}

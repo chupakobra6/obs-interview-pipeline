@@ -11,6 +11,7 @@ import (
 	"math"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -48,7 +49,9 @@ func (e *AudioQualityError) Error() string {
 }
 
 // AudioVerification records a complete content comparison and binds it to the
-// exact source and output bytes. Sample counts are stereo frames, not interleaved values.
+// exact source and output bytes. Sample counts are stereo frames, not interleaved
+// values. For a trim, SourceSamples covers the comparison interval, while
+// OriginalSourceSamples records how far each original decoder ran to EOF.
 type AudioVerification struct {
 	Version                int     `json:"version"`
 	Algorithm              string  `json:"algorithm"`
@@ -67,6 +70,23 @@ type AudioVerification struct {
 	OutputSamples          []int64 `json:"output_samples"`
 	SourceSHA256           string  `json:"source_sha256"`
 	OutputSHA256           string  `json:"output_sha256"`
+
+	RetainedRange         *EdgeRange `json:"retained_range,omitempty"`
+	OriginalSourceSamples []int64    `json:"original_source_samples,omitempty"`
+}
+
+// ValidateRange ties the PCM evidence to the exact edit being published.
+func (v AudioVerification) ValidateRange(edge EdgeRange) error {
+	if err := v.validateProof(); err != nil {
+		return err
+	}
+	if err := edge.Validate(); err != nil {
+		return err
+	}
+	if (!edge.Trimmed() && v.RetainedRange == nil) || (v.RetainedRange != nil && *v.RetainedRange == edge) {
+		return nil
+	}
+	return fmt.Errorf("audio verification did not prove the requested retained range")
 }
 
 // ValidateOutput rejects incomplete/obsolete evidence and changed output files.
@@ -117,6 +137,33 @@ func (v AudioVerification) validateProof() error {
 	if v.SourceTracks < 1 || v.SourceTracks > MaxAudioTracks || v.OutputTracks < 1 || len(v.SourceSamples) != v.SourceTracks || len(v.OutputSamples) != v.OutputTracks || (v.Merge && v.OutputTracks != 1) || (!v.Merge && v.OutputTracks != v.SourceTracks) {
 		return fmt.Errorf("invalid audio verification track coverage")
 	}
+	if v.RetainedRange != nil {
+		edge := *v.RetainedRange
+		if !edge.Trimmed() || edge.Validate() != nil || edge.SourceSHA256 != v.SourceSHA256 || len(v.OriginalSourceSamples) != v.SourceTracks {
+			return fmt.Errorf("invalid audio retained range evidence")
+		}
+		start, end := edge.AudioFrames()
+		if end != 0 && end <= start {
+			return fmt.Errorf("empty audio retained range")
+		}
+		for i, decoded := range v.OriginalSourceSamples {
+			if decoded <= start {
+				return fmt.Errorf("empty audio retained range for source track %d", i)
+			}
+			if end != 0 && end-decoded > audioDurationToleranceFrames {
+				return fmt.Errorf("source track %d ended before audio retained range end", i)
+			}
+			retained := decoded
+			if end != 0 {
+				retained = min(retained, end)
+			}
+			if retained-start != v.SourceSamples[i] {
+				return fmt.Errorf("incomplete audio retained range for source track %d", i)
+			}
+		}
+	} else if len(v.OriginalSourceSamples) != 0 {
+		return fmt.Errorf("unexpected audio retained range evidence")
+	}
 	minFrames := int64(math.MaxInt64)
 	for _, n := range v.SourceSamples {
 		if n <= 0 {
@@ -163,14 +210,38 @@ func (v AudioVerification) validateProof() error {
 // are summed here, independently of the encoder's mixing filter. Memory is
 // bounded by 200 ms PCM blocks; keep uses two processes, merge at most 17.
 func VerifyAudio(ctx context.Context, ffmpeg, input, output string, source, outputProbe Probe, merge bool) (AudioVerification, error) {
-	return verifyAudio(ctx, ffmpeg, input, output, source, outputProbe, merge, false)
+	return verifyAudio(ctx, ffmpeg, input, output, source, outputProbe, merge, false, EdgeRange{})
+}
+
+// VerifyAudioRange compares the final audio directly with the retained PCM
+// from the original recording. The encoder's trim filter is not used as evidence.
+func VerifyAudioRange(ctx context.Context, ffmpeg, input, output string, source, outputProbe Probe, merge bool, edge EdgeRange) (AudioVerification, error) {
+	if err := edge.Validate(); err != nil {
+		return AudioVerification{}, err
+	}
+	return verifyAudio(ctx, ffmpeg, input, output, source, outputProbe, merge, false, edge)
 }
 
 func VerifyTranscriptionMix(ctx context.Context, ffmpeg, input, output string, source, outputProbe Probe) (AudioVerification, error) {
-	return verifyAudio(ctx, ffmpeg, input, output, source, outputProbe, true, true)
+	return verifyAudio(ctx, ffmpeg, input, output, source, outputProbe, true, true, EdgeRange{})
 }
 
-func verifyAudio(ctx context.Context, ffmpeg, input, output string, source, outputProbe Probe, merge, checkMono bool) (AudioVerification, error) {
+// AudioFrames returns the first retained stereo frame and the first dropped one.
+// An end of zero preserves the original decoder tail, including codec padding.
+func (r EdgeRange) AudioFrames() (start, end int64) {
+	start = audioFrameAt(r.Start)
+	if r.End != r.SourceDuration {
+		end = audioFrameAt(r.End)
+	}
+	return start, end
+}
+
+func audioFrameAt(at time.Duration) int64 {
+	seconds, remainder := at/time.Second, at%time.Second
+	return int64(seconds)*audioRate + int64((remainder*audioRate+time.Second-1)/time.Second)
+}
+
+func verifyAudio(ctx context.Context, ffmpeg, input, output string, source, outputProbe Probe, merge, checkMono bool, edge EdgeRange) (AudioVerification, error) {
 	v := AudioVerification{Version: AudioVerificationVersion, Algorithm: AudioVerificationAlgorithm, Merge: merge, SourceTracks: source.AudioCount(), OutputTracks: outputProbe.AudioCount(), SampleRate: audioRate, WindowMilliseconds: audioWindowMilliseconds, MinimumCorrelation: 1}
 	if v.SourceTracks < 1 || v.SourceTracks > MaxAudioTracks || (!merge && v.SourceTracks != v.OutputTracks) || (merge && v.OutputTracks != 1) {
 		return v, fmt.Errorf("unsupported audio verification track counts")
@@ -193,6 +264,20 @@ func verifyAudio(ctx context.Context, ffmpeg, input, output string, source, outp
 	if err != nil {
 		return v, err
 	}
+	var sourceStart, outputStart float64
+	if edge.Trimmed() {
+		if v.SourceSHA256 != edge.SourceSHA256 {
+			return v, fmt.Errorf("audio retained range source SHA256 mismatch")
+		}
+		start, end := edge.AudioFrames()
+		if end != 0 && end <= start {
+			return v, fmt.Errorf("empty audio retained range")
+		}
+		v.RetainedRange = &edge
+		v.OriginalSourceSamples = make([]int64, v.SourceTracks)
+		sourceStart = audioFormatStart(source)
+		outputStart = audioFormatStart(outputProbe)
+	}
 	v.OutputSHA256, err = FileSHA256(ctx, output)
 	if err != nil {
 		return v, err
@@ -200,10 +285,10 @@ func verifyAudio(ctx context.Context, ffmpeg, input, output string, source, outp
 	v.SourceSamples = make([]int64, v.SourceTracks)
 	v.OutputSamples = make([]int64, v.OutputTracks)
 	if merge {
-		err = verifyAudioGroup(ctx, ffmpeg, input, output, source.Audios(), outputProbe.Audios()[0], &v, 0, checkMono)
+		err = verifyAudioGroup(ctx, ffmpeg, input, output, source.Audios(), outputProbe.Audios()[0], sourceStart, outputStart, &v, 0, checkMono)
 	} else {
 		for i, s := range source.Audios() {
-			if err = verifyAudioGroup(ctx, ffmpeg, input, output, []Stream{s}, outputProbe.Audios()[i], &v, i, false); err != nil {
+			if err = verifyAudioGroup(ctx, ffmpeg, input, output, []Stream{s}, outputProbe.Audios()[i], sourceStart, outputStart, &v, i, false); err != nil {
 				break
 			}
 		}
@@ -240,22 +325,6 @@ func verifyAudio(ctx context.Context, ffmpeg, input, output string, source, outp
 	if comparisonErr != nil {
 		return v, comparisonErr
 	}
-	// Matching decoders can both report an early successful EOF. Compare every
-	// decoded timeline to its own declared stream end before certifying coverage.
-	for _, group := range []struct {
-		name    string
-		streams []Stream
-		samples []int64
-	}{
-		{"source", source.Audios(), v.SourceSamples},
-		{"output", outputProbe.Audios(), v.OutputSamples},
-	} {
-		for i, stream := range group.streams {
-			if err := validateDecodedAudioEnd(group.name, stream, group.samples[i]); err != nil {
-				return v, err
-			}
-		}
-	}
 	v.Complete = true
 	v.MonoCompatible = checkMono
 	if err = v.validateProof(); err != nil {
@@ -265,18 +334,15 @@ func verifyAudio(ctx context.Context, ffmpeg, input, output string, source, outp
 	return v, nil
 }
 
-func validateDecodedAudioEnd(name string, stream Stream, frames int64) error {
-	if end, known := stream.EndSeconds(); known {
-		expected := math.Max(0, end)
-		decoded := float64(frames) / audioRate
-		if math.Abs(decoded-expected) > float64(audioDurationToleranceFrames)/audioRate+1.0/audioRate {
-			return fmt.Errorf("%s audio stream %d decoded end %.3fs differs from declared end %.3fs (150ms tolerance)", name, stream.Index, decoded, expected)
-		}
+func audioFormatStart(probe Probe) float64 {
+	start, err := strconv.ParseFloat(probe.Format.StartTime, 64)
+	if err != nil || !finiteAudio(start) {
+		return 0
 	}
-	return nil
+	return start
 }
 
-func verifyAudioGroup(ctx context.Context, ffmpeg, input, output string, sources []Stream, out Stream, v *AudioVerification, index int, checkMono bool) error {
+func verifyAudioGroup(ctx context.Context, ffmpeg, input, output string, sources []Stream, out Stream, sourceStart, outputStart float64, v *AudioVerification, index int, checkMono bool) error {
 	groupCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	decoders := make([]*audioDecoder, 0, len(sources)+1)
@@ -286,14 +352,27 @@ func verifyAudioGroup(ctx context.Context, ffmpeg, input, output string, sources
 			d.close()
 		}
 	}()
+	var start, end int64
+	startDecoder := startAudioDecoder
+	trimmed := v.RetainedRange != nil
+	if trimmed {
+		start, end = v.RetainedRange.AudioFrames()
+		startDecoder = startTimelineAudioDecoder
+	}
+	strictDecode := checkMono || trimmed
 	for _, s := range sources {
-		d, err := startAudioDecoder(groupCtx, ffmpeg, input, s.Index)
+		d, err := startDecoder(groupCtx, ffmpeg, input, s.Index)
 		if err != nil {
 			return err
 		}
 		decoders = append(decoders, d)
+		if start != 0 {
+			if err = d.discardSilenceUntil(start); err != nil {
+				return fmt.Errorf("source audio stream %d before retained range: %w", s.Index, err)
+			}
+		}
 	}
-	d, err := startAudioDecoder(groupCtx, ffmpeg, output, out.Index)
+	d, err := startDecoder(groupCtx, ffmpeg, output, out.Index)
 	if err != nil {
 		return err
 	}
@@ -309,7 +388,7 @@ func verifyAudioGroup(ctx context.Context, ffmpeg, input, output string, sources
 		longest := 0
 		var strongestChannelEnergy [2]float64
 		for i, dec := range decoders[:len(sources)] {
-			samples, err := dec.readBlock()
+			samples, err := dec.readRetainedBlock(end)
 			if err != nil {
 				return fmt.Errorf("source audio stream %d: %w", sources[i].Index, err)
 			}
@@ -321,11 +400,11 @@ func verifyAudioGroup(ctx context.Context, ffmpeg, input, output string, sources
 			}
 			v.SourceSamples[sourceIndex] += int64(n / 2)
 			if dec.done {
-				if checkMono && len(dec.stderr.data) != 0 {
-					return fmt.Errorf("source audio stream %d reported a decode error: %s", sources[i].Index, strings.TrimSpace(string(dec.stderr.data)))
-				}
-				if err := validateDecodedAudioEnd("source", sources[i], v.SourceSamples[sourceIndex]); err != nil {
+				if err := dec.validateEOF("source", sources[i], sourceStart, strictDecode); err != nil {
 					return err
+				}
+				if end != 0 && end-dec.frames > audioDurationToleranceFrames {
+					return fmt.Errorf("source audio stream %d decoded end %.3fs is before retained range end %.3fs", sources[i].Index, float64(dec.frames)/audioRate, float64(end)/audioRate)
 				}
 			}
 			for channel := 0; channel < 2; channel++ {
@@ -346,10 +425,7 @@ func verifyAudioGroup(ctx context.Context, ffmpeg, input, output string, sources
 		}
 		v.OutputSamples[index] += int64(len(samples) / 2)
 		if d.done {
-			if checkMono && len(d.stderr.data) != 0 {
-				return fmt.Errorf("ASR mix reported a decode error: %s", strings.TrimSpace(string(d.stderr.data)))
-			}
-			if err := validateDecodedAudioEnd("output", out, v.OutputSamples[index]); err != nil {
+			if err := d.validateEOF("output", out, outputStart, strictDecode); err != nil {
 				return err
 			}
 		}
@@ -393,6 +469,23 @@ func verifyAudioGroup(ctx context.Context, ffmpeg, input, output string, sources
 				return fmt.Errorf("ASR downmix would cancel active audio at %.3fs", float64(window*audioWindowMilliseconds)/1000)
 			}
 			v.ActiveWindows++
+		}
+	}
+	if trimmed {
+		for i, dec := range decoders[:len(sources)] {
+			// Recheck the discarded suffix for digital silence and make sure
+			// the original decoder reached EOF, not just the end of the cut.
+			if err := dec.discardSilenceUntil(0); err != nil {
+				return fmt.Errorf("source audio stream %d after retained range: %w", sources[i].Index, err)
+			}
+			if err := dec.validateEOF("source", sources[i], sourceStart, strictDecode); err != nil {
+				return err
+			}
+			sourceIndex := index
+			if v.Merge {
+				sourceIndex = i
+			}
+			v.OriginalSourceSamples[sourceIndex] = dec.frames
 		}
 	}
 	return nil
@@ -500,11 +593,25 @@ type audioDecoder struct {
 	stderr   *audioStderr
 	bytes    []byte
 	samples  []float64
+	frames   int64
 	done     bool
 }
 
 func startAudioDecoder(ctx context.Context, ffmpeg, path string, index int) (*audioDecoder, error) {
-	cmd := exec.CommandContext(ctx, ffmpeg, "-nostdin", "-v", "error", "-xerror", "-err_detect", "explode", "-threads", "1", "-i", path, "-map", fmt.Sprintf("0:%d", index), "-vn", "-sn", "-dn", "-af", "aresample=48000:async=1:first_pts=0", "-ac", "2", "-ar", "48000", "-threads", "1", "-f", "f32le", "pipe:1")
+	return startAudioDecoderWithTiming(ctx, ffmpeg, path, index, false)
+}
+
+func startTimelineAudioDecoder(ctx context.Context, ffmpeg, path string, index int) (*audioDecoder, error) {
+	return startAudioDecoderWithTiming(ctx, ffmpeg, path, index, true)
+}
+
+func startAudioDecoderWithTiming(ctx context.Context, ffmpeg, path string, index int, timeline bool) (*audioDecoder, error) {
+	args := []string{"-nostdin", "-v", "error", "-xerror", "-err_detect", "explode", "-threads", "1"}
+	if timeline {
+		args = append(args, "-copyts", "-start_at_zero")
+	}
+	args = append(args, "-i", path, "-map", fmt.Sprintf("0:%d", index), "-vn", "-sn", "-dn", "-af", "aresample=48000:async=1:first_pts=0", "-ac", "2", "-ar", "48000", "-threads", "1", "-f", "f32le", "pipe:1")
+	cmd := exec.CommandContext(ctx, ffmpeg, args...)
 	stderr := &audioStderr{}
 	cmd.Stderr = stderr
 	// Own the read end so Wait can observe the process exit without closing
@@ -550,7 +657,7 @@ func (d *audioDecoder) wait() {
 	}
 }
 
-func (d *audioDecoder) readPCM() (int, error) {
+func (d *audioDecoder) readPCM(bytes []byte) (int, error) {
 	d.readMu.Lock()
 	d.reading = true
 	select {
@@ -559,7 +666,7 @@ func (d *audioDecoder) readPCM() (int, error) {
 	default:
 	}
 	d.readMu.Unlock()
-	n, err := io.ReadFull(d.pipe, d.bytes)
+	n, err := io.ReadFull(d.pipe, bytes)
 	d.readMu.Lock()
 	d.reading = false
 	d.readMu.Unlock()
@@ -567,10 +674,43 @@ func (d *audioDecoder) readPCM() (int, error) {
 }
 
 func (d *audioDecoder) readBlock() ([]float64, error) {
-	if d.done {
+	return d.readFrames(audioWindowFrames)
+}
+
+// A limit of zero reads until EOF. This checks discarded samples on the same
+// normalised clock as the retained comparison, independent of edge detection.
+func (d *audioDecoder) discardSilenceUntil(limit int64) error {
+	for !d.done && (limit == 0 || d.frames < limit) {
+		block := int64(audioWindowFrames)
+		if limit != 0 {
+			block = min(block, limit-d.frames)
+		}
+		samples, err := d.readFrames(block)
+		if err != nil {
+			return err
+		}
+		for i, sample := range samples {
+			if sample != 0 {
+				frame := d.frames - int64(len(samples)/2) + int64(i/2)
+				return fmt.Errorf("discarded audio is not silent at %.3fs", float64(frame)/audioRate)
+			}
+		}
+	}
+	return nil
+}
+
+func (d *audioDecoder) readRetainedBlock(end int64) ([]float64, error) {
+	if end == 0 {
+		return d.readBlock()
+	}
+	return d.readFrames(min(audioWindowFrames, end-d.frames))
+}
+
+func (d *audioDecoder) readFrames(frames int64) ([]float64, error) {
+	if d.done || frames <= 0 {
 		return nil, nil
 	}
-	n, err := d.readPCM()
+	n, err := d.readPCM(d.bytes[:frames*8])
 	if errors.Is(err, os.ErrDeadlineExceeded) {
 		<-d.waitDone
 		waitErr := d.waitErr
@@ -592,6 +732,7 @@ func (d *audioDecoder) readBlock() ([]float64, error) {
 	if n%8 != 0 {
 		return nil, fmt.Errorf("partial stereo PCM frame")
 	}
+	d.frames += int64(n / 8)
 	out := d.samples[:n/4]
 	for i := range out {
 		x := float64(math.Float32frombits(binary.LittleEndian.Uint32(d.bytes[i*4:])))
@@ -602,6 +743,23 @@ func (d *audioDecoder) readBlock() ([]float64, error) {
 	}
 	return out, nil
 }
+
+// Matching decoders can both stop early with exit status 0. Check their declared
+// stream ends independently, after normalising a ranged decode's container clock.
+func (d *audioDecoder) validateEOF(name string, stream Stream, formatStart float64, strict bool) error {
+	if strict && len(d.stderr.data) != 0 {
+		return fmt.Errorf("%s audio stream %d reported a decode error: %s", name, stream.Index, strings.TrimSpace(string(d.stderr.data)))
+	}
+	if end, known := stream.EndSeconds(); known {
+		expected := math.Max(0, end-formatStart)
+		decoded := float64(d.frames) / audioRate
+		if math.Abs(decoded-expected) > float64(audioDurationToleranceFrames)/audioRate+1.0/audioRate {
+			return fmt.Errorf("%s audio stream %d decoded end %.3fs differs from declared end %.3fs (150ms tolerance)", name, stream.Index, decoded, expected)
+		}
+	}
+	return nil
+}
+
 func (d *audioDecoder) close() {
 	d.stopRead()
 	d.pipe.Close()

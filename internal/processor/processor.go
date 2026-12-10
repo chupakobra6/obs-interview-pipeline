@@ -22,8 +22,10 @@ import (
 )
 
 const (
-	manifestVersion              = 4
-	compressionCheckpointVersion = 2
+	manifestVersion              = 5
+	legacyManifestVersion        = 4
+	compressionCheckpointVersion = 3
+	legacyCheckpointVersion      = 2
 	minimumCompressionTimeout    = 2 * time.Minute
 	minimumTranscriptionTimeout  = 3 * time.Minute
 )
@@ -36,6 +38,7 @@ type Compressor interface {
 type EncodeSettings struct {
 	AudioBitrateKbps    int
 	ForceVideoTranscode bool
+	EdgeTrim            *media.EdgeRange
 }
 
 type CompressionAttempt struct {
@@ -53,6 +56,8 @@ type Compression struct {
 	SourceAudioTracks int                  `json:"source_audio_tracks"`
 	OutputAudioTracks int                  `json:"output_audio_tracks"`
 	AudioBitrateKbps  int                  `json:"audio_bitrate_kbps"`
+	EdgeTrim          *media.EdgeRange     `json:"edge_trim,omitempty"`
+	EdgeTrimFallback  string               `json:"edge_trim_fallback,omitempty"`
 }
 
 type FFmpegCompressor struct {
@@ -68,6 +73,9 @@ func (c FFmpegCompressor) Compress(ctx context.Context, inputPath, outputPath st
 	output, err := process.CombinedOutput(exec.CommandContext(ctx, c.Config.FFmpegCommand, args...))
 	if err != nil {
 		return Compression{}, fmt.Errorf("compress video: %w: %s", err, compact(output))
+	}
+	if settings.EdgeTrim != nil && len(bytes.TrimSpace(output)) != 0 {
+		return Compression{}, fmt.Errorf("compress trimmed video reported a media error: %s", compact(output))
 	}
 	return compression, nil
 }
@@ -86,12 +94,26 @@ func (c FFmpegCompressor) command(inputPath, outputPath string, source media.Pro
 	if source.AudioCount() == 0 {
 		return Compression{}, nil, fmt.Errorf("source has no audio stream")
 	}
-	filters := make([]string, 0, 2)
+	edge := settings.EdgeTrim
+	sameFrameRate := media.MatchesFrameRate(video, c.Config.OutputFPS)
+	filters := make([]string, 0, 4)
 	if video.Width != c.Config.OutputWidth || video.Height != c.Config.OutputHeight {
 		filters = append(filters, fmt.Sprintf("scale=%d:%d:flags=lanczos", c.Config.OutputWidth, c.Config.OutputHeight))
 	}
-	if !media.MatchesFrameRate(video, c.Config.OutputFPS) {
+	if !sameFrameRate {
 		filters = append(filters, fmt.Sprintf("fps=%d", c.Config.OutputFPS))
+	}
+	if edge != nil {
+		if !edge.Trimmed() || edge.Validate() != nil || (edge.FrameStep == 1) != sameFrameRate {
+			return Compression{}, nil, fmt.Errorf("invalid compression trim range")
+		}
+		// Where conversion is needed, keep the full input available to the
+		// original fps filter so it selects exactly the same presentation frames.
+		trim := fmt.Sprintf("trim=start_frame=%d", edge.StartFrame/edge.FrameStep)
+		if edge.End < edge.SourceDuration {
+			trim += fmt.Sprintf(":end_frame=%d", edge.EndFrame/edge.FrameStep)
+		}
+		filters = append(filters, trim, "setpts=PTS-STARTPTS")
 	}
 	copyVideo := !settings.ForceVideoTranscode && video.CodecName == "hevc" && len(filters) == 0
 	videoMode := "transcode"
@@ -105,34 +127,55 @@ func (c FFmpegCompressor) command(inputPath, outputPath string, source media.Pro
 		SourceAudioTracks: source.AudioCount(),
 		OutputAudioTracks: source.AudioCount(),
 		AudioBitrateKbps:  settings.AudioBitrateKbps,
+		EdgeTrim:          edge,
 	}
 	if options.AudioMode == policy.AudioMerge {
 		compression.OutputAudioTracks = 1
 	}
 	args := []string{
 		"-hide_banner", "-loglevel", "error", "-nostdin", "-y",
-		"-i", inputPath,
+	}
+	if edge != nil {
+		args = append(args, "-xerror", "-copyts", "-start_at_zero")
 	}
 	// Every audio decoder owns an independent demuxer. A shared demuxer can
 	// stop AAC inputs early in both preserve and merge modes.
-	for range source.AudioCount() {
+	for range source.AudioCount() + 1 {
+		if edge != nil {
+			args = append(args, "-err_detect", "explode")
+		}
 		args = append(args, "-i", inputPath)
 	}
 	args = append(args, "-map", "0:v:0", "-map_metadata", "0", "-map_chapters", "0")
 	if options.AudioMode == policy.AudioMerge && source.AudioCount() > 1 {
-		args = append(args, "-filter_complex", mergedAudioFilter(source.AudioCount(), 1), "-map", "[aout]")
+		filter, outputLabel := mergedAudioFilter(source.AudioCount(), 1), "[aout]"
+		if edge != nil {
+			filter += ";[aout]" + trimAudioFilter(*edge) + "[trimmed]"
+			outputLabel = "[trimmed]"
+		}
+		args = append(args, "-filter_complex", filter, "-map", outputLabel)
 	} else {
 		for index := 0; index < source.AudioCount(); index++ {
 			args = append(args, "-map", fmt.Sprintf("%d:a:%d", index+1, index))
+		}
+		if edge != nil {
+			args = append(args, "-af", "aresample=48000:async=1:first_pts=0,"+trimAudioFilter(*edge))
 		}
 	}
 	if len(filters) > 0 {
 		args = append(args, "-vf", strings.Join(filters, ","))
 	}
+	if edge != nil {
+		args = append(args, "-fps_mode:v", "passthrough")
+	}
 	if copyVideo {
 		args = append(args, "-c:v", "copy", "-tag:v", "hvc1")
 	} else {
-		videoBitrateKbps, err := c.videoBitrateKbps(source, compression.OutputAudioTracks, settings.AudioBitrateKbps)
+		duration := source.DurationSeconds()
+		if edge != nil {
+			duration = edge.Duration().Seconds()
+		}
+		videoBitrateKbps, err := c.videoBitrateKbps(source.SizeBytes(), duration, compression.OutputAudioTracks, settings.AudioBitrateKbps)
 		if err != nil {
 			return Compression{}, nil, err
 		}
@@ -157,6 +200,15 @@ func (c FFmpegCompressor) command(inputPath, outputPath string, source media.Pro
 	return compression, args, nil
 }
 
+func trimAudioFilter(edge media.EdgeRange) string {
+	start, end := edge.AudioFrames()
+	filter := fmt.Sprintf("atrim=start_sample=%d", start)
+	if end > 0 {
+		filter += fmt.Sprintf(":end_sample=%d", end)
+	}
+	return filter + ",asetpts=N/SR/TB"
+}
+
 func mergedAudioFilter(trackCount, firstInput int) string {
 	inputs := make([]string, 0, trackCount)
 	preparation := make([]string, 0, trackCount)
@@ -169,15 +221,14 @@ func mergedAudioFilter(trackCount, firstInput int) string {
 	return strings.Join(preparation, ";") + fmt.Sprintf(";%samix=inputs=%d:duration=longest:normalize=0,volume=1/%d[aout]", strings.Join(inputs, ""), trackCount, trackCount)
 }
 
-func (c FFmpegCompressor) videoBitrateKbps(source media.Probe, outputAudioTracks, audioBitrateKbps int) (int, error) {
-	duration := source.DurationSeconds()
-	if duration <= 0 || source.SizeBytes() <= 0 {
+func (c FFmpegCompressor) videoBitrateKbps(sourceBytes int64, duration float64, outputAudioTracks, audioBitrateKbps int) (int, error) {
+	if duration <= 0 || sourceBytes <= 0 {
 		return 0, fmt.Errorf("source size and duration are required for bounded compression")
 	}
 	// Reserve two percentage points for MP4 muxing variance so the configured
 	// maximum is a practical upper bound instead of an optimistic media target.
 	mediaPercent := c.Config.MaxOutputSizePercent - 2
-	totalTargetKbps := int(float64(source.SizeBytes()*8) / duration / 1000 * float64(mediaPercent) / 100)
+	totalTargetKbps := int(float64(sourceBytes) * 8 / duration / 1000 * float64(mediaPercent) / 100)
 	videoTargetKbps := totalTargetKbps - outputAudioTracks*audioBitrateKbps
 	if videoTargetKbps < 128 {
 		return 0, fmt.Errorf("source bitrate is too low for bounded HEVC compression")
@@ -190,16 +241,18 @@ type RemoveFunc func(string) error
 type TrashFunc func(context.Context, string) error
 type AudioVerifyFunc func(context.Context, string, string, string, media.Probe, media.Probe, bool) (media.AudioVerification, error)
 type VideoVerifyFunc func(context.Context, string, string, string, media.Probe, media.Probe) error
+type EdgeRangeFunc func(context.Context, string, string, media.Probe, int) (media.EdgeRange, error)
 
 type Pipeline struct {
-	Config      config.Config
-	Transcriber asr.Transcriber
-	Compressor  Compressor
-	Probe       ProbeFunc
-	Remove      RemoveFunc
-	Trash       TrashFunc
-	VerifyAudio AudioVerifyFunc
-	VerifyVideo VideoVerifyFunc
+	Config          config.Config
+	Transcriber     asr.Transcriber
+	Compressor      Compressor
+	Probe           ProbeFunc
+	Remove          RemoveFunc
+	Trash           TrashFunc
+	VerifyAudio     AudioVerifyFunc
+	VerifyVideo     VideoVerifyFunc
+	DetectEdgeRange EdgeRangeFunc
 }
 
 type Result struct {
@@ -253,14 +306,15 @@ type compressionCheckpoint struct {
 
 func New(cfg config.Config) Pipeline {
 	return Pipeline{
-		Config:      cfg,
-		Transcriber: asr.Runner{Config: cfg},
-		Compressor:  FFmpegCompressor{Config: cfg},
-		Probe:       media.Inspect,
-		Remove:      os.Remove,
-		Trash:       moveToTrash,
-		VerifyAudio: media.VerifyAudio,
-		VerifyVideo: media.VerifyVideoPlayback,
+		Config:          cfg,
+		Transcriber:     asr.Runner{Config: cfg},
+		Compressor:      FFmpegCompressor{Config: cfg},
+		Probe:           media.Inspect,
+		Remove:          os.Remove,
+		Trash:           moveToTrash,
+		VerifyAudio:     media.VerifyAudio,
+		VerifyVideo:     media.VerifyVideoPlayback,
+		DetectEdgeRange: media.DetectSafeEdgeRange,
 	}
 }
 
@@ -342,8 +396,9 @@ func (p Pipeline) ProcessWithSource(ctx context.Context, inputPath string, optio
 	if err != nil {
 		return Result{}, err
 	}
-	if options.DeleteSource {
-		if err := p.verifyVideoPlayback(ctx, resolvedInput, tempVideo, sourceProbe, outputProbe); err != nil {
+	verifyPlayback := options.DeleteSource || compression.EdgeTrim != nil
+	if options.DeleteSource && compression.EdgeTrim == nil {
+		if err := p.verifyVideoPlayback(ctx, resolvedInput, tempVideo, sourceProbe, outputProbe, compression.EdgeTrim); err != nil {
 			// An audio-only checkpoint cannot authorize reusing video that failed playback.
 			err = errors.Join(err, os.Remove(tempCheckpoint))
 			return Result{}, fmt.Errorf("verify compressed video before publication; source kept: %w", err)
@@ -352,7 +407,12 @@ func (p Pipeline) ProcessWithSource(ctx context.Context, inputPath string, optio
 	if err := os.RemoveAll(workDir); err != nil && !os.IsNotExist(err) {
 		return Result{}, fmt.Errorf("reset ASR work directory: %w", err)
 	}
-	asrInput := resolvedInput
+	asrInput, asrProbe := resolvedInput, sourceProbe
+	asrInputSHA256 := audioVerification.SourceSHA256
+	if compression.EdgeTrim != nil || (options.AudioMode == policy.AudioMerge && sourceProbe.AudioCount() > 1) {
+		asrInput, asrProbe = tempVideo, outputProbe
+		asrInputSHA256 = audioVerification.OutputSHA256
+	}
 	useASRMix := options.AudioMode == policy.AudioPreserve && sourceProbe.AudioCount() > 1
 	var asrMixProof media.AudioVerification
 	if useASRMix {
@@ -360,20 +420,19 @@ func (p Pipeline) ProcessWithSource(ctx context.Context, inputPath string, optio
 		if err := os.MkdirAll(workDir, 0o700); err != nil {
 			return Result{}, fmt.Errorf("create ASR mix workspace: %w", err)
 		}
-		asrInput = filepath.Join(workDir, "asr.flac")
-		audioCtx, cancel := context.WithTimeout(ctx, compressionTimeout(sourceProbe.DurationSeconds()))
-		asrMixProof, err = p.prepareTranscriptionMix(audioCtx, resolvedInput, asrInput, sourceProbe)
+		mixPath := filepath.Join(workDir, "asr.flac")
+		audioCtx, cancel := context.WithTimeout(ctx, compressionTimeout(asrProbe.DurationSeconds()))
+		asrMixProof, err = p.prepareTranscriptionMix(audioCtx, asrInput, mixPath, asrProbe)
 		cancel()
 		if err != nil {
 			return Result{}, fmt.Errorf("prepare verified ASR audio: %w", err)
 		}
-		if asrMixProof.SourceSHA256 != audioVerification.SourceSHA256 {
-			return Result{}, fmt.Errorf("source content changed between compression and audio preparation; source kept")
+		if asrMixProof.SourceSHA256 != asrInputSHA256 {
+			return Result{}, fmt.Errorf("ASR source content changed between compression and audio preparation; source kept")
 		}
-	} else if options.AudioMode == policy.AudioMerge && sourceProbe.AudioCount() > 1 {
-		asrInput = tempVideo
+		asrInput = mixPath
 	}
-	asrResult, err := transcribeWithTimeout(ctx, p.Transcriber.Transcribe, asrInput, workDir, sourceProbe.DurationSeconds())
+	asrResult, err := transcribeWithTimeout(ctx, p.Transcriber.Transcribe, asrInput, workDir, asrProbe.DurationSeconds())
 	if err != nil {
 		return Result{}, err
 	}
@@ -401,7 +460,7 @@ func (p Pipeline) ProcessWithSource(ctx context.Context, inputPath string, optio
 		Options:           options,
 		CompletedAt:       completedAt,
 	}
-	if options.DeleteSource {
+	if verifyPlayback {
 		manifestValue.VideoPlaybackSHA256 = audioVerification.OutputSHA256
 	}
 	if err := writeJSON(tempManifest, manifestValue); err != nil {
@@ -479,6 +538,12 @@ func (p Pipeline) ensureCompression(
 ) (Compression, media.Probe, media.AudioVerification, error) {
 	settings := p.compressionSettings()
 	if checkpoint, ok := p.validCompressionCheckpoint(ctx, checkpointPath, videoPath, inputPath, sourceIdentity, sourceProbe, options, settings); ok {
+		if checkpoint.Compression.EdgeTrim != nil {
+			if err := p.verifyVideoPlayback(ctx, inputPath, videoPath, sourceProbe, checkpoint.OutputProbe, checkpoint.Compression.EdgeTrim); err != nil {
+				err = errors.Join(err, os.Remove(checkpointPath))
+				return Compression{}, media.Probe{}, media.AudioVerification{}, fmt.Errorf("verify compressed video before publication; source kept: %w", err)
+			}
+		}
 		return checkpoint.Compression, checkpoint.OutputProbe, checkpoint.AudioVerification, nil
 	}
 	if err := os.RemoveAll(tempDir); err != nil {
@@ -488,11 +553,16 @@ func (p Pipeline) ensureCompression(
 		return Compression{}, media.Probe{}, media.AudioVerification{}, fmt.Errorf("recreate processing directory: %w", err)
 	}
 
-	// All encoding, probing and PCM checks share one deadline across the ladder.
+	// Optional edge analysis must not consume the existing compression budget.
 	timeout := compressionTimeout(sourceProbe.DurationSeconds())
+	edge, err := p.planOptionalTrim(ctx, inputPath, sourceProbe, timeout)
+	if err != nil {
+		return Compression{}, media.Probe{}, media.AudioVerification{}, fmt.Errorf("check recording edges; source kept: %w", err)
+	}
+	// All encoding, probing and PCM checks share one deadline across attempts.
 	attemptCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	compression, outputProbe, audioVerification, err := p.compressAttempts(attemptCtx, inputPath, videoPath, sourceIdentity, sourceProbe, options)
+	compression, outputProbe, audioVerification, err := p.compressWithOptionalTrim(attemptCtx, inputPath, videoPath, sourceIdentity, sourceProbe, options, edge)
 	if err != nil {
 		if errors.Is(attemptCtx.Err(), context.DeadlineExceeded) {
 			return Compression{}, media.Probe{}, media.AudioVerification{}, fmt.Errorf("compression exceeded %s safety timeout: %w", timeout, err)
@@ -525,6 +595,60 @@ func (p Pipeline) ensureCompression(
 	return compression, outputProbe, audioVerification, nil
 }
 
+func (p Pipeline) planOptionalTrim(ctx context.Context, inputPath string, source media.Probe, timeout time.Duration) (*media.EdgeRange, error) {
+	if p.DetectEdgeRange == nil {
+		return nil, nil
+	}
+	edgeCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	edge, err := p.DetectEdgeRange(edgeCtx, p.Config.FFmpegCommand, inputPath, source, p.Config.OutputFPS)
+	if parentErr := ctx.Err(); parentErr != nil {
+		return nil, parentErr
+	}
+	if errors.Is(err, context.DeadlineExceeded) && errors.Is(edgeCtx.Err(), context.DeadlineExceeded) {
+		return nil, nil
+	}
+	if err != nil || !edge.Trimmed() {
+		return nil, err
+	}
+	return &edge, nil
+}
+
+func (p Pipeline) compressWithOptionalTrim(ctx context.Context, inputPath, videoPath string, identity media.FileIdentity, source media.Probe, options policy.Options, edge *media.EdgeRange) (Compression, media.Probe, media.AudioVerification, error) {
+	compression, output, verification, err := p.compressAttempts(ctx, inputPath, videoPath, identity, source, options, edge)
+	if edge == nil {
+		return compression, output, verification, err
+	}
+	if err == nil {
+		err = p.verifyVideoPlayback(ctx, inputPath, videoPath, source, output, edge)
+	}
+	if err == nil {
+		return compression, output, verification, nil
+	}
+	trimFailure := fmt.Errorf("trimmed output rejected: %w", err)
+	if err := ctx.Err(); err != nil {
+		return Compression{}, media.Probe{}, media.AudioVerification{}, errors.Join(trimFailure, err)
+	}
+	// Retry the ordinary fully verified path only while the original is still
+	// exactly the one the edge proof read.
+	if err := validateSourceIdentity(inputPath, identity); err != nil {
+		return Compression{}, media.Probe{}, media.AudioVerification{}, fmt.Errorf("cannot retry with the full recording; source kept: %w", err)
+	}
+	digest, err := media.FileSHA256(ctx, inputPath)
+	if err != nil {
+		return Compression{}, media.Probe{}, media.AudioVerification{}, fmt.Errorf("could not check source before encoding without trim: %w", err)
+	}
+	if digest != edge.SourceSHA256 {
+		return Compression{}, media.Probe{}, media.AudioVerification{}, fmt.Errorf("source changed after verifying recording edges; source kept")
+	}
+	compression, output, verification, err = p.compressAttempts(ctx, inputPath, videoPath, identity, source, options, nil)
+	if err != nil {
+		return Compression{}, media.Probe{}, media.AudioVerification{}, errors.Join(trimFailure, err)
+	}
+	compression.EdgeTrimFallback = trimFailure.Error()
+	return compression, output, verification, nil
+}
+
 // audioBitrates starts at the configured target, then only raises it to known
 // AAC targets. A saved proof never authorizes an arbitrary bitrate.
 func audioBitrates(initial int) []int {
@@ -549,14 +673,14 @@ func allowedAudioBitrate(initial, actual int) bool {
 	return false
 }
 
-func (p Pipeline) compressAttempts(ctx context.Context, inputPath, videoPath string, identity media.FileIdentity, source media.Probe, options policy.Options) (Compression, media.Probe, media.AudioVerification, error) {
+func (p Pipeline) compressAttempts(ctx context.Context, inputPath, videoPath string, identity media.FileIdentity, source media.Probe, options policy.Options, edge *media.EdgeRange) (Compression, media.Probe, media.AudioVerification, error) {
 	if p.VerifyAudio == nil {
 		return Compression{}, media.Probe{}, media.AudioVerification{}, fmt.Errorf("audio verifier is unavailable; source must be kept")
 	}
 	var failed []CompressionAttempt
 	var lastErr error
 	for _, rate := range audioBitrates(p.Config.AudioBitrateKbps) {
-		settings := EncodeSettings{AudioBitrateKbps: rate}
+		settings := EncodeSettings{AudioBitrateKbps: rate, EdgeTrim: edge}
 		for mode := 0; mode < 2; mode++ {
 			if err := ctx.Err(); err != nil {
 				return Compression{}, media.Probe{}, media.AudioVerification{}, err
@@ -576,7 +700,8 @@ func (p Pipeline) compressAttempts(ctx context.Context, inputPath, videoPath str
 				expectedTracks = 1
 			}
 			if compression.AudioBitrateKbps != rate || compression.AudioMode != options.AudioMode || compression.SourceAudioTracks != source.AudioCount() || compression.OutputAudioTracks != expectedTracks ||
-				(compression.VideoMode != "copy" && compression.VideoMode != "transcode") || (settings.ForceVideoTranscode && compression.VideoMode != "transcode") {
+				!reflect.DeepEqual(compression.EdgeTrim, edge) ||
+				(compression.VideoMode != "copy" && compression.VideoMode != "transcode") || ((settings.ForceVideoTranscode || edge != nil) && compression.VideoMode != "transcode") {
 				return Compression{}, media.Probe{}, media.AudioVerification{}, fmt.Errorf("compressor returned unexpected encoding settings; source kept")
 			}
 			output, err := p.Probe(ctx, p.Config.FFprobeCommand, videoPath)
@@ -587,10 +712,16 @@ func (p Pipeline) compressAttempts(ctx context.Context, inputPath, videoPath str
 			if sizeErr != nil && (compression.VideoMode != "copy" || source.SizeBytes() <= 0 || output.SizeBytes() <= 0) {
 				return Compression{}, media.Probe{}, media.AudioVerification{}, fmt.Errorf("validate compressed output: %w", sizeErr)
 			}
-			if err := media.ValidateCompressed(source, output, p.Config.OutputWidth, p.Config.OutputHeight, p.Config.OutputFPS, rate, compression.OutputAudioTracks); err != nil {
+			if err := media.ValidateCompressedRange(source, output, p.Config.OutputWidth, p.Config.OutputHeight, p.Config.OutputFPS, rate, compression.OutputAudioTracks, edge); err != nil {
 				return Compression{}, media.Probe{}, media.AudioVerification{}, fmt.Errorf("validate compressed output: %w", err)
 			}
-			verification, err := p.VerifyAudio(ctx, p.Config.FFmpegCommand, inputPath, videoPath, source, output, options.AudioMode == policy.AudioMerge)
+			var verification media.AudioVerification
+			merge := options.AudioMode == policy.AudioMerge
+			if edge == nil {
+				verification, err = p.VerifyAudio(ctx, p.Config.FFmpegCommand, inputPath, videoPath, source, output, merge)
+			} else {
+				verification, err = media.VerifyAudioRange(ctx, p.Config.FFmpegCommand, inputPath, videoPath, source, output, merge, *edge)
+			}
 			if contextErr := ctx.Err(); contextErr != nil {
 				return Compression{}, media.Probe{}, media.AudioVerification{}, contextErr
 			}
@@ -605,6 +736,9 @@ func (p Pipeline) compressAttempts(ctx context.Context, inputPath, videoPath str
 			}
 			if verification.SourceTracks != source.AudioCount() || verification.OutputTracks != output.AudioCount() || verification.Merge != (options.AudioMode == policy.AudioMerge) {
 				return Compression{}, media.Probe{}, media.AudioVerification{}, fmt.Errorf("audio verification does not cover the selected tracks; source kept")
+			}
+			if err := verification.ValidateRange(edgeRangeValue(edge)); err != nil {
+				return Compression{}, media.Probe{}, media.AudioVerification{}, fmt.Errorf("invalid audio verification range; source kept: %w", err)
 			}
 			if err := verification.ValidateOutput(ctx, videoPath); err != nil {
 				return Compression{}, media.Probe{}, media.AudioVerification{}, fmt.Errorf("invalid audio verification; source kept: %w", err)
@@ -648,11 +782,16 @@ func (p Pipeline) validCompressionCheckpoint(
 		return compressionCheckpoint{}, false
 	}
 	var checkpoint compressionCheckpoint
-	if json.Unmarshal(payload, &checkpoint) != nil ||
-		checkpoint.Version != compressionCheckpointVersion ||
+	if json.Unmarshal(payload, &checkpoint) != nil {
+		return compressionCheckpoint{}, false
+	}
+	legacy := checkpoint.Version == legacyCheckpointVersion
+	edge := checkpoint.Compression.EdgeTrim
+	if (checkpoint.Version != compressionCheckpointVersion && !legacy) ||
+		(edge != nil && (legacy || checkpoint.Compression.VideoMode != "transcode")) ||
 		checkpoint.SourcePath != inputPath ||
 		checkpoint.SourceIdentity != sourceIdentity ||
-		!reflect.DeepEqual(checkpoint.SourceProbe, sourceProbe) ||
+		!sourceProbe.MatchesStored(checkpoint.SourceProbe, legacy) ||
 		checkpoint.Options.AudioMode != options.AudioMode ||
 		checkpoint.Settings != settings {
 		return compressionCheckpoint{}, false
@@ -671,13 +810,16 @@ func (p Pipeline) validCompressionCheckpoint(
 		return compressionCheckpoint{}, false
 	}
 	actualOutput, err := p.Probe(ctx, p.Config.FFprobeCommand, videoPath)
-	if err != nil || !reflect.DeepEqual(actualOutput, checkpoint.OutputProbe) {
+	if err != nil || !actualOutput.MatchesStored(checkpoint.OutputProbe, legacy) {
 		return compressionCheckpoint{}, false
 	}
-	if err := media.ValidateCompressed(sourceProbe, actualOutput, p.Config.OutputWidth, p.Config.OutputHeight, p.Config.OutputFPS, checkpoint.Compression.AudioBitrateKbps, checkpoint.Compression.OutputAudioTracks); err != nil {
+	if err := media.ValidateCompressedRange(sourceProbe, actualOutput, p.Config.OutputWidth, p.Config.OutputHeight, p.Config.OutputFPS, checkpoint.Compression.AudioBitrateKbps, checkpoint.Compression.OutputAudioTracks, edge); err != nil {
 		return compressionCheckpoint{}, false
 	}
 	if err := media.ValidateSizeLimit(sourceProbe, actualOutput, p.Config.MaxOutputSizePercent); err != nil {
+		return compressionCheckpoint{}, false
+	}
+	if err := checkpoint.AudioVerification.ValidateRange(edgeRangeValue(edge)); err != nil {
 		return compressionCheckpoint{}, false
 	}
 	if err := checkpoint.AudioVerification.ValidateOutput(ctx, videoPath); err != nil {
@@ -686,7 +828,15 @@ func (p Pipeline) validCompressionCheckpoint(
 	if err := checkpoint.AudioVerification.ValidateSource(ctx, inputPath); err != nil {
 		return compressionCheckpoint{}, false
 	}
+	checkpoint.OutputProbe = actualOutput
 	return checkpoint, true
+}
+
+func edgeRangeValue(edge *media.EdgeRange) media.EdgeRange {
+	if edge == nil {
+		return media.EdgeRange{}
+	}
+	return *edge
 }
 
 func (p Pipeline) compressionSettings() compressionSettings {
@@ -735,12 +885,15 @@ func stageTimeout(durationSeconds, realtimeDivisor float64, minimum time.Duratio
 	return timeout
 }
 
-func (p Pipeline) verifyVideoPlayback(ctx context.Context, sourcePath, videoPath string, source, output media.Probe) error {
+func (p Pipeline) verifyVideoPlayback(ctx context.Context, sourcePath, videoPath string, source, output media.Probe, edge *media.EdgeRange) error {
 	if p.VerifyVideo == nil {
 		return fmt.Errorf("video playback verifier unavailable")
 	}
 	decodeCtx, cancel := context.WithTimeout(ctx, compressionTimeout(output.DurationSeconds()))
 	defer cancel()
+	if edge != nil {
+		return media.VerifyVideoPlaybackRange(decodeCtx, p.Config.FFmpegCommand, sourcePath, videoPath, source, output, p.Config.OutputFPS, edge)
+	}
 	return p.VerifyVideo(decodeCtx, p.Config.FFmpegCommand, sourcePath, videoPath, source, output)
 }
 
@@ -764,7 +917,7 @@ func (p Pipeline) VerifyPublishedCompression(ctx context.Context, inputPath, fin
 	if err := p.validateCompressedProbe(saved, saved.SourceProbe, output); err != nil {
 		return Result{}, err
 	}
-	if err := p.verifyVideoPlayback(ctx, "", videoPath, saved.SourceProbe, output); err != nil {
+	if err := p.verifyVideoPlayback(ctx, "", videoPath, saved.SourceProbe, output, saved.Compression.EdgeTrim); err != nil {
 		return Result{}, err
 	}
 	if err := saved.AudioVerification.ValidateOutput(ctx, videoPath); err != nil {
@@ -795,8 +948,9 @@ func (p Pipeline) readPublishedCompression(ctx context.Context, inputPath, final
 	if err := json.Unmarshal(payload, &saved); err != nil {
 		return manifest{}, media.Probe{}, fmt.Errorf("decode existing manifest: %w", err)
 	}
-	if saved.Version != manifestVersion {
-		return manifest{}, media.Probe{}, fmt.Errorf("existing manifest version is %d, want %d", saved.Version, manifestVersion)
+	legacy := saved.Version == legacyManifestVersion
+	if saved.Version != manifestVersion && !legacy {
+		return manifest{}, media.Probe{}, fmt.Errorf("existing manifest version is %d, want %d or %d", saved.Version, legacyManifestVersion, manifestVersion)
 	}
 	if saved.SourcePath != inputPath {
 		return manifest{}, media.Probe{}, fmt.Errorf("final directory belongs to different source %s", saved.SourcePath)
@@ -814,6 +968,10 @@ func (p Pipeline) readPublishedCompression(ctx context.Context, inputPath, final
 		!allowedAudioBitrate(p.Config.AudioBitrateKbps, saved.Compression.AudioBitrateKbps) {
 		return manifest{}, media.Probe{}, fmt.Errorf("existing compression settings are invalid")
 	}
+	edge := saved.Compression.EdgeTrim
+	if edge != nil && (legacy || saved.Compression.VideoMode != "transcode" || saved.VideoPlaybackSHA256 == "" || saved.VideoPlaybackSHA256 != saved.AudioVerification.OutputSHA256) {
+		return manifest{}, media.Probe{}, fmt.Errorf("existing trimmed video has no matching playback proof")
+	}
 	if err := validateTranscript(transcriptPath, filepath.Base(finalDir), saved.ASR); err != nil {
 		return manifest{}, media.Probe{}, err
 	}
@@ -824,11 +982,14 @@ func (p Pipeline) readPublishedCompression(ctx context.Context, inputPath, final
 	if err != nil {
 		return manifest{}, media.Probe{}, fmt.Errorf("probe existing compressed output: %w", err)
 	}
-	if !reflect.DeepEqual(currentOutput, saved.OutputProbe) {
+	if !currentOutput.MatchesStored(saved.OutputProbe, legacy) {
 		return manifest{}, media.Probe{}, fmt.Errorf("existing output media probe differs from its manifest")
 	}
 	if saved.AudioVerification.SourceTracks != saved.SourceProbe.AudioCount() || saved.AudioVerification.OutputTracks != currentOutput.AudioCount() || saved.AudioVerification.Merge != (options.AudioMode == policy.AudioMerge) {
 		return manifest{}, media.Probe{}, fmt.Errorf("existing audio verification does not cover the selected tracks; source kept")
+	}
+	if err := saved.AudioVerification.ValidateRange(edgeRangeValue(edge)); err != nil {
+		return manifest{}, media.Probe{}, fmt.Errorf("existing output lacks valid audio range proof; source kept: %w", err)
 	}
 	if err := saved.AudioVerification.ValidateOutput(ctx, videoPath); err != nil {
 		return manifest{}, media.Probe{}, fmt.Errorf("existing output lacks valid audio preservation proof; source kept: %w", err)
@@ -838,7 +999,7 @@ func (p Pipeline) readPublishedCompression(ctx context.Context, inputPath, final
 }
 
 func (p Pipeline) validateCompressedProbe(saved manifest, source, output media.Probe) error {
-	if err := media.ValidateCompressed(source, output, p.Config.OutputWidth, p.Config.OutputHeight, p.Config.OutputFPS, saved.Compression.AudioBitrateKbps, saved.Compression.OutputAudioTracks); err != nil {
+	if err := media.ValidateCompressedRange(source, output, p.Config.OutputWidth, p.Config.OutputHeight, p.Config.OutputFPS, saved.Compression.AudioBitrateKbps, saved.Compression.OutputAudioTracks, saved.Compression.EdgeTrim); err != nil {
 		return fmt.Errorf("validate existing compressed output: %w", err)
 	}
 	if err := media.ValidateSizeLimit(source, output, p.Config.MaxOutputSizePercent); err != nil {
@@ -882,7 +1043,7 @@ func (p Pipeline) finishExisting(ctx context.Context, inputPath, finalDir, video
 		return Result{}, err
 	}
 	if options.DeleteSource {
-		if err := p.verifyVideoPlayback(ctx, inputPath, videoPath, currentSource, currentOutput); err != nil {
+		if err := p.verifyVideoPlayback(ctx, inputPath, videoPath, currentSource, currentOutput, saved.Compression.EdgeTrim); err != nil {
 			return Result{}, fmt.Errorf("verify published video; source kept: %w", err)
 		}
 		if saved.VideoPlaybackSHA256 != saved.AudioVerification.OutputSHA256 {

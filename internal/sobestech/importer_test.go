@@ -124,6 +124,10 @@ func TestImporterTracksExistingValidatedResultWithoutReimport(t *testing.T) {
 	if err := writeJSONAtomic(filepath.Join(finalDir, "manifest.json"), manifest); err != nil {
 		t.Fatal(err)
 	}
+	// An older manifest did not capture format origin or chapters.
+	sourceProbe.Format.StartTime = "0.000000"
+	sourceProbe.Chapters = []media.Chapter{{ID: 1}}
+	outputProbe.Format.StartTime = "0.000000"
 	importer := New(cfg)
 	importer.Now = func() time.Time { return time.Now().Add(time.Minute) }
 	probeCalls := 0
@@ -179,12 +183,40 @@ func TestImporterTracksExistingValidatedResultWithoutReimport(t *testing.T) {
 func TestImporterAdoptsPublishedMergeWithVerifiedSourceAndOutput(t *testing.T) {
 	for _, test := range []struct {
 		name               string
+		trimmed            bool
 		alter              func(*finalManifest)
 		wantErr            string
 		seedOldReceipts    bool
 		replaceDuringProbe bool
 	}{
 		{name: "keep and merge at saved AAC target"},
+		{name: "adopt trimmed media with a linked source, range and playback proof", trimmed: true},
+		{
+			name: "trimmed output metadata differs", trimmed: true,
+			alter:   func(saved *finalManifest) { saved.OutputProbe.Format.StartTime = "0.1" },
+			wantErr: "output probe differs from its manifest",
+		},
+		{
+			name: "trimmed output has no matching playback proof", trimmed: true,
+			alter:   func(saved *finalManifest) { saved.VideoPlaybackSHA256 = strings.Repeat("1", 64) },
+			wantErr: "no matching video playback proof",
+		},
+		{
+			name: "trim range is not bound to the compared audio", trimmed: true,
+			alter: func(saved *finalManifest) {
+				saved.AudioVerification.RetainedRange = nil
+				saved.AudioVerification.OriginalSourceSamples = nil
+			},
+			wantErr: "did not prove the requested retained range",
+		},
+		{
+			name: "trimmed output proof matches only on paper", trimmed: true,
+			alter: func(saved *finalManifest) {
+				saved.VideoPlaybackSHA256 = strings.Repeat("1", 64)
+				saved.AudioVerification.OutputSHA256 = saved.VideoPlaybackSHA256
+			},
+			wantErr: "output SHA256 mismatch",
+		},
 		{name: "reconsider exhausted and accepted receipts from before upgrade", seedOldReceipts: true},
 		{name: "retry when published manifest is replaced during validation", replaceDuringProbe: true},
 		{
@@ -262,6 +294,33 @@ func TestImporterAdoptsPublishedMergeWithVerifiedSourceAndOutput(t *testing.T) {
 			saved.Compression.SourceAudioTracks = 2
 			saved.Compression.OutputAudioTracks = 1
 			saved.Compression.AudioBitrateKbps = 128
+			if test.trimmed {
+				sourceProbe.Format.StartTime = "0.000000"
+				sourceProbe.Streams[0].Duration = "60.000000"
+				sourceProbe.Streams[0].StartTime = "0.000000"
+				outputProbe.Format.Duration = "50.000000"
+				outputProbe.Format.StartTime = "0.000000"
+				for idx := range outputProbe.Streams {
+					outputProbe.Streams[idx].Duration = "50.000000"
+					outputProbe.Streams[idx].StartTime = "0.000000"
+				}
+				edge := media.EdgeRange{
+					Start: 5 * time.Second, End: 55 * time.Second, SourceDuration: time.Minute,
+					VideoEnd: time.Minute, StartFrame: 150, EndFrame: 1650, FrameStep: 1, SourceSHA256: sourceHash,
+				}
+				saved.Version = edgeProofManifestVersion
+				saved.SourceProbe = sourceProbe
+				saved.OutputProbe = outputProbe
+				saved.Compression.EdgeTrim = &edge
+				saved.AudioVerification.RetainedRange = &edge
+				saved.AudioVerification.OriginalSourceSamples = []int64{2880000, 2880000}
+				saved.AudioVerification.SourceSamples = []int64{2400000, 2400000}
+				saved.AudioVerification.OutputSamples = []int64{2400000}
+				saved.AudioVerification.MinimumDurationSeconds = 50
+				saved.AudioVerification.Windows = 250
+				saved.AudioVerification.ActiveWindows = 250
+				saved.VideoPlaybackSHA256 = outputHash
+			}
 			if test.alter != nil {
 				test.alter(&saved)
 			}
@@ -280,7 +339,7 @@ func TestImporterAdoptsPublishedMergeWithVerifiedSourceAndOutput(t *testing.T) {
 				t.Fatal(err)
 			}
 			if test.seedOldReceipts {
-				oldKey := strings.TrimPrefix(importer.retryDependencies(manifestPath), dependencyValidationRevision+":")
+				oldKey := "2:" + strings.TrimPrefix(importer.retryDependencies(manifestPath), dependencyValidationRevision+":")
 				exhausted := receipt{
 					Version: receiptVersion, Status: "failed", Attempts: maximumImportAttempts,
 					ManifestPath: manifestPath, DependencyKey: oldKey,
@@ -336,6 +395,9 @@ func TestImporterAdoptsPublishedMergeWithVerifiedSourceAndOutput(t *testing.T) {
 			}
 			if _, err := os.Stat(staging); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("published result was staged again: %v", err)
+			}
+			if _, err := os.Stat(source); err != nil {
+				t.Fatalf("adopting a finished result changed the original: %v", err)
 			}
 			if accepted, ok := readReceipt(receiptPath); !ok || accepted.DependencyKey != importer.retryDependencies(manifestPath) {
 				t.Fatalf("published result receipt = %+v, present=%v", accepted, ok)

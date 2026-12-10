@@ -11,7 +11,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"reflect"
 	"regexp"
 	"sort"
 	"strings"
@@ -29,7 +28,8 @@ const (
 	maximumImportAttempts        = 3
 	dependencyRetryDelay         = 15 * time.Minute
 	audioProofManifestVersion    = 4
-	dependencyValidationRevision = "2"
+	edgeProofManifestVersion     = 5
+	dependencyValidationRevision = "3"
 )
 
 var recordingTimestampPattern = regexp.MustCompile(`_([0-9]{4}-[0-9]{2}-[0-9]{2})_([0-9]{2}-[0-9]{2}-[0-9]{2})\.[0-9]+$`)
@@ -97,17 +97,19 @@ type receipt struct {
 type retryOnTimerError struct{ error }
 
 type finalManifest struct {
-	Version           int                     `json:"version"`
-	SourcePath        string                  `json:"source_path"`
-	SourceProbe       media.Probe             `json:"source_probe"`
-	OutputProbe       media.Probe             `json:"output_probe"`
-	Options           policy.Options          `json:"options"`
-	AudioVerification media.AudioVerification `json:"audio_verification"`
-	Compression       struct {
-		AudioMode         string `json:"audio_mode"`
-		SourceAudioTracks int    `json:"source_audio_tracks"`
-		OutputAudioTracks int    `json:"output_audio_tracks"`
-		AudioBitrateKbps  int    `json:"audio_bitrate_kbps"`
+	Version             int                     `json:"version"`
+	SourcePath          string                  `json:"source_path"`
+	SourceProbe         media.Probe             `json:"source_probe"`
+	OutputProbe         media.Probe             `json:"output_probe"`
+	Options             policy.Options          `json:"options"`
+	AudioVerification   media.AudioVerification `json:"audio_verification"`
+	VideoPlaybackSHA256 string                  `json:"video_playback_sha256,omitempty"`
+	Compression         struct {
+		AudioMode         string           `json:"audio_mode"`
+		SourceAudioTracks int              `json:"source_audio_tracks"`
+		OutputAudioTracks int              `json:"output_audio_tracks"`
+		AudioBitrateKbps  int              `json:"audio_bitrate_kbps"`
+		EdgeTrim          *media.EdgeRange `json:"edge_trim,omitempty"`
 	} `json:"compression"`
 }
 
@@ -511,6 +513,11 @@ func (i Importer) validExistingFinal(ctx context.Context, sourcePath, stagingPat
 	}
 	bitrate := i.Config.AudioBitrateKbps
 	expectedAudioTracks := saved.Compression.OutputAudioTracks
+	edge := saved.Compression.EdgeTrim
+	if saved.Version > edgeProofManifestVersion || (saved.Version < edgeProofManifestVersion && (edge != nil || saved.AudioVerification.RetainedRange != nil)) {
+		return false, fmt.Errorf("unsupported existing pipeline result manifest version %d for the retained range", saved.Version)
+	}
+	currentProof := saved.Version == edgeProofManifestVersion
 	requiresAudioProof := saved.Version >= audioProofManifestVersion
 	if requiresAudioProof {
 		if err := saved.Options.Validate(); err != nil {
@@ -532,8 +539,23 @@ func (i Importer) validExistingFinal(ctx context.Context, sourcePath, stagingPat
 		if bitrate < 32 || bitrate > 320 {
 			return false, fmt.Errorf("invalid existing pipeline AAC bitrate %d", bitrate)
 		}
+		if currentProof {
+			if saved.Options.TranscriptOnly || !sourceProbe.MatchesStored(saved.SourceProbe, false) {
+				return false, fmt.Errorf("existing pipeline source probe or processing mode differs from its manifest")
+			}
+			var retained media.EdgeRange
+			if edge != nil {
+				retained = *edge
+				if !retained.Trimmed() || saved.VideoPlaybackSHA256 == "" || saved.VideoPlaybackSHA256 != proof.OutputSHA256 {
+					return false, fmt.Errorf("trimmed existing pipeline result has no matching video playback proof")
+				}
+			}
+			if err := proof.ValidateRange(retained); err != nil {
+				return false, fmt.Errorf("verify existing pipeline retained range: %w", err)
+			}
+		}
 	} else {
-		if !reflect.DeepEqual(saved.SourceProbe, sourceProbe) {
+		if !sourceProbe.MatchesStored(saved.SourceProbe, true) {
 			return false, fmt.Errorf("existing pipeline source probe differs from its legacy manifest")
 		}
 		expectedOptions := policy.Options{DeleteSource: true, AudioMode: policy.AudioPreserve}
@@ -546,10 +568,10 @@ func (i Importer) validExistingFinal(ctx context.Context, sourcePath, stagingPat
 	if err != nil {
 		return false, fmt.Errorf("probe existing pipeline video: %w", classifyProbeError(err))
 	}
-	if !requiresAudioProof && !reflect.DeepEqual(actualOutput, saved.OutputProbe) {
-		return false, fmt.Errorf("existing pipeline output probe differs from its legacy manifest")
+	if (!requiresAudioProof || currentProof) && !actualOutput.MatchesStored(saved.OutputProbe, !currentProof) {
+		return false, fmt.Errorf("existing pipeline output probe differs from its manifest")
 	}
-	if err := media.ValidateCompressed(sourceProbe, actualOutput, i.Config.OutputWidth, i.Config.OutputHeight, i.Config.OutputFPS, bitrate, expectedAudioTracks); err != nil {
+	if err := media.ValidateCompressedRange(sourceProbe, actualOutput, i.Config.OutputWidth, i.Config.OutputHeight, i.Config.OutputFPS, bitrate, expectedAudioTracks, edge); err != nil {
 		return false, fmt.Errorf("validate existing pipeline video: %w", err)
 	}
 	if err := media.ValidateSizeLimit(sourceProbe, actualOutput, i.Config.MaxOutputSizePercent); err != nil {
