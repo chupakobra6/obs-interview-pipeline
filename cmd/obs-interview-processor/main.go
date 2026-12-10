@@ -246,6 +246,8 @@ func loadJobArgs(home, name string, args []string) (config.Config, policy.Option
 	deleteSource := flags.Bool("delete-source", false, "delete source after successful validation")
 	audioMode := flags.String("audio-mode", policy.AudioPreserve, "audio mode: preserve or merge")
 	transcriptOnly := flags.Bool("transcript-only", false, "save the transcript and move the source to Trash after validation")
+	frames := flags.Bool("frames-and-transcript", false, "save frames and transcript, then move the source to Trash after validation")
+	interval := flags.Int("frame-interval", 10, "frame interval in seconds: 10 or 30")
 	if err := flags.Parse(args); err != nil {
 		return config.Config{}, policy.Options{}, nil, err
 	}
@@ -253,24 +255,45 @@ func loadJobArgs(home, name string, args []string) (config.Config, policy.Option
 	if err != nil {
 		return config.Config{}, policy.Options{}, nil, err
 	}
-	deleteWasSet, audioWasSet := false, false
+	deleteWasSet, audioWasSet, intervalWasSet, framesWasSet := false, false, false, false
 	flags.Visit(func(item *flag.Flag) {
 		switch item.Name {
 		case "delete-source":
 			deleteWasSet = true
 		case "audio-mode":
 			audioWasSet = true
+		case "frame-interval":
+			intervalWasSet = true
+		case "frames-and-transcript":
+			framesWasSet = true
 		}
 	})
+	if name == "enqueue-sobestech" && (framesWasSet || intervalWasSet) {
+		return config.Config{}, policy.Options{}, nil, fmt.Errorf("frame mode is not available for SobesTech")
+	}
+	if intervalWasSet && !*frames {
+		return config.Config{}, policy.Options{}, nil, fmt.Errorf("--frame-interval requires --frames-and-transcript")
+	}
+	if *frames && *interval != 10 && *interval != 30 {
+		return config.Config{}, policy.Options{}, nil, fmt.Errorf("--frame-interval must be 10 or 30")
+	}
+	if *frames && (*transcriptOnly || deleteWasSet || audioWasSet) {
+		return config.Config{}, policy.Options{}, nil, fmt.Errorf("--frames-and-transcript cannot be combined with --transcript-only, --delete-source or --audio-mode")
+	}
 	if *transcriptOnly {
 		if deleteWasSet || audioWasSet {
 			return config.Config{}, policy.Options{}, nil, fmt.Errorf("--transcript-only cannot be combined with --delete-source or --audio-mode")
 		}
 		*deleteSource, *audioMode = true, ""
+	} else if *frames {
+		*deleteSource, *audioMode = true, ""
 	} else if !deleteWasSet {
 		*deleteSource = cfg.DeleteSourceOnSuccess
 	}
 	options := policy.Options{DeleteSource: *deleteSource, AudioMode: *audioMode, TranscriptOnly: *transcriptOnly}
+	if *frames {
+		options.FrameIntervalSeconds = *interval
+	}
 	if err := options.Validate(); err != nil {
 		return config.Config{}, policy.Options{}, nil, err
 	}
@@ -521,7 +544,7 @@ func runQueue(ctx context.Context, cfg config.Config, stdout, stderr io.Writer) 
 			if processErr == nil {
 				job.Output = &jobqueue.Output{
 					FinalDir: result.FinalDir, VideoPath: result.VideoPath,
-					TranscriptPath: result.TranscriptPath, ManifestPath: result.ManifestPath,
+					TranscriptPath: result.TranscriptPath, ManifestPath: result.ManifestPath, TimelinePath: result.TimelinePath,
 				}
 			}
 			if finishErr := jobqueue.Finish(cfg, path, job, processErr); finishErr != nil {
@@ -536,7 +559,12 @@ func runQueue(ctx context.Context, cfg config.Config, stdout, stderr io.Writer) 
 			}
 			fmt.Fprintf(stdout, "%s completed %s -> %s (%d -> %d bytes)\n", time.Now().Format(time.RFC3339), job.Path, result.FinalDir, result.SourceBytes, result.OutputBytes)
 			message := "видео и расшифровка готовы"
-			if job.Options.TranscriptOnly {
+			if job.Options.FrameIntervalSeconds != 0 {
+				message = "кадры и расшифровка сохранены"
+				if result.ASR.ValidationStatus == "speech-coverage-unconfirmed" {
+					message = "кадры и расшифровка с непроверенными участками сохранены"
+				}
+			} else if job.Options.TranscriptOnly {
 				message = "расшифровка сохранена, запись в Корзине"
 				if result.ASR.ValidationStatus == "speech-coverage-unconfirmed" {
 					message = "расшифровка с непроверенными участками, запись в Корзине"
@@ -846,7 +874,7 @@ func writeAtomic(path string, payload []byte, mode os.FileMode) error {
 }
 
 func usage(out io.Writer) {
-	fmt.Fprintln(out, "usage: obs-interview-processor <install|doctor|prompt|enqueue|import-sobestech|run-queue|process> [--config path] [--transcript-only | --delete-source bool --audio-mode preserve|merge] [recording]")
+	fmt.Fprintln(out, "usage: obs-interview-processor <install|doctor|prompt|enqueue|import-sobestech|run-queue|process> [--config path] [--transcript-only | --frames-and-transcript [--frame-interval 10|30] | --delete-source bool --audio-mode preserve|merge] [recording]")
 	fmt.Fprintln(out, "       obs-interview-processor status [--config path] <job-id>")
 }
 

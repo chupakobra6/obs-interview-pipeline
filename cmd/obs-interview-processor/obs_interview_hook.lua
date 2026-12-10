@@ -51,7 +51,7 @@ local function on_frontend_event(event)
 end
 
 function script_description()
-    return "После остановки записи предлагает сжать и расшифровать файл; исходник и режим аудио выбираются в диалоге."
+    return "После остановки записи предлагает обработать файл; режим и его параметры выбираются в диалоге."
 end
 
 function script_properties()

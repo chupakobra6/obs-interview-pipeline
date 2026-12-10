@@ -121,13 +121,35 @@ func (v AudioVerification) ValidateSource(ctx context.Context, path string) erro
 
 // TranscriptionDuration requires proof that all source tracks reached the ASR mix.
 func (v AudioVerification) TranscriptionDuration(sourceTracks int) (float64, error) {
-	if err := v.validateProof(); err != nil {
+	if err := v.validateTranscriptionMix(sourceTracks); err != nil {
 		return 0, err
 	}
-	if !v.Merge || !v.MonoCompatible || v.SourceTracks != sourceTracks || v.ActiveWindows == 0 {
+	if v.ActiveWindows == 0 {
 		return 0, fmt.Errorf("audio verification did not prove an active, mono-compatible mix of all source tracks")
 	}
 	return float64(v.OutputSamples[0]) / audioRate, nil
+}
+
+// ValidateSilentTranscriptionMix checks the complete PCM comparison. A
+// separate native-channel decode must prove exact silence before ASR can be skipped.
+func (v AudioVerification) ValidateSilentTranscriptionMix(sourceTracks int) error {
+	if err := v.validateTranscriptionMix(sourceTracks); err != nil {
+		return err
+	}
+	if v.ActiveWindows != 0 {
+		return fmt.Errorf("audio verification found active audio")
+	}
+	return nil
+}
+
+func (v AudioVerification) validateTranscriptionMix(sourceTracks int) error {
+	if err := v.validateProof(); err != nil {
+		return err
+	}
+	if !v.Merge || !v.MonoCompatible || v.SourceTracks != sourceTracks || v.RetainedRange != nil {
+		return fmt.Errorf("audio verification did not prove a full mono-compatible mix of all source tracks")
+	}
+	return nil
 }
 
 func (v AudioVerification) validateProof() error {

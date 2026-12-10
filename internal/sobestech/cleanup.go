@@ -26,7 +26,7 @@ func receiptID(path string) string {
 // Enqueue records the choice made in the SobesTech prompt. A manual enqueue
 // of the same file never confers authority to remove the app's original.
 func Enqueue(cfg config.Config, id, stagingPath string, options policy.Options) (jobqueue.Job, error) {
-	if !validReceiptID.MatchString(id) || options.TranscriptOnly {
+	if !validReceiptID.MatchString(id) || options.WithoutVideo() {
 		return jobqueue.Job{}, fmt.Errorf("invalid SobesTech receipt or processing mode")
 	}
 	saved, ok := readReceipt(filepath.Join(cfg.SobesTechReceiptsDir(), id+".json"))
@@ -139,7 +139,7 @@ func (i Importer) cleanupReady(job jobqueue.Job) (bool, error) {
 
 func (i Importer) cleanupOriginal(ctx context.Context, saved receipt, job jobqueue.Job, manifestHash string) error {
 	if saved.ManifestSHA256 != manifestHash || saved.SourceSHA256 == "" || job.Source == nil || *job.Source != *saved.StagingIdentity ||
-		job.Path != saved.StagingPath || !job.Options.DeleteSource || job.Options.TranscriptOnly || job.Output == nil || job.Error != "" || job.FinishedAt.IsZero() {
+		job.Path != saved.StagingPath || !job.Options.DeleteSource || job.Options.WithoutVideo() || job.Output == nil || job.Error != "" || job.FinishedAt.IsZero() {
 		return fmt.Errorf("original kept: the completed job no longer matches the imported recording")
 	}
 	finalDir := filepath.Join(i.Config.OutputDir, strings.TrimSuffix(filepath.Base(job.Path), filepath.Ext(job.Path)))

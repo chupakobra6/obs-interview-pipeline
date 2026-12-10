@@ -259,6 +259,7 @@ type Result struct {
 	SourcePath        string                  `json:"source_path"`
 	FinalDir          string                  `json:"final_dir"`
 	VideoPath         string                  `json:"video_path,omitempty"`
+	TimelinePath      string                  `json:"timeline_path,omitempty"`
 	TranscriptPath    string                  `json:"transcript_path"`
 	ManifestPath      string                  `json:"manifest_path"`
 	SourceBytes       int64                   `json:"source_bytes"`
@@ -337,8 +338,8 @@ func (p Pipeline) ProcessWithSource(ctx context.Context, inputPath string, optio
 		return Result{}, fmt.Errorf("input filename has no stem")
 	}
 	finalDir := filepath.Join(p.Config.OutputDir, stem)
-	if options.TranscriptOnly {
-		return p.processTranscriptOnly(ctx, resolvedInput, finalDir, options, expectedSource)
+	if options.WithoutVideo() {
+		return p.processWithoutVideo(ctx, resolvedInput, finalDir, options, expectedSource)
 	}
 	finalVideo := filepath.Join(finalDir, "recording.mp4")
 	finalTranscript := filepath.Join(finalDir, "transcript.md")

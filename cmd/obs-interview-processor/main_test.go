@@ -678,6 +678,41 @@ func TestLoadJobArgsUsesConfigDefaultAndExplicitChoices(t *testing.T) {
 	}
 }
 
+func TestFrameModeJobArguments(t *testing.T) {
+	home := t.TempDir()
+	cfgPath := filepath.Join(home, "config.json")
+	if err := config.Write(cfgPath, config.Default(home)); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		args     []string
+		interval int
+	}{
+		{[]string{"--frames-and-transcript"}, 10},
+		{[]string{"--frames-and-transcript", "--frame-interval=30"}, 30},
+	} {
+		args := append([]string{"--config", cfgPath}, tc.args...)
+		_, options, _, err := loadJobArgs(home, "enqueue", args)
+		if err != nil || options != (policy.Options{DeleteSource: true, FrameIntervalSeconds: tc.interval}) {
+			t.Fatalf("args %v: options %+v, error %v", tc.args, options, err)
+		}
+	}
+	for _, args := range [][]string{
+		{"--frame-interval=10"}, {"--frames-and-transcript", "--frame-interval=0"},
+		{"--frames-and-transcript", "--frame-interval=20"}, {"--frames-and-transcript", "--transcript-only"},
+		{"--frames-and-transcript", "--delete-source=false"}, {"--frames-and-transcript", "--audio-mode=merge"},
+	} {
+		for _, name := range []string{"enqueue", "process"} {
+			if _, _, _, err := loadJobArgs(home, name, append([]string{"--config", cfgPath}, args...)); err == nil {
+				t.Fatalf("%s accepted %v", name, args)
+			}
+		}
+	}
+	if _, _, _, err := loadJobArgs(home, "enqueue-sobestech", []string{"--config", cfgPath, "--frames-and-transcript"}); err == nil {
+		t.Fatal("SobesTech accepted frame mode")
+	}
+}
+
 func TestApplicationPath(t *testing.T) {
 	command := "/Users/igor/Library/Application Support/obs-interview-pipeline/OBS Interview Notifier.app/Contents/MacOS/obs-interview-notifier"
 	want := "/Users/igor/Library/Application Support/obs-interview-pipeline/OBS Interview Notifier.app"

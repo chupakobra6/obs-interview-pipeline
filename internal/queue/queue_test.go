@@ -89,6 +89,11 @@ func TestLookupValidatesTerminalReceiptsWithoutRewritingHistory(t *testing.T) {
 	modern.Source = &media.FileIdentity{SizeBytes: 16}
 	modern.Options.AudioMode = policy.AudioPreserve
 	modern.Output = &Output{FinalDir: "/tmp/result", VideoPath: "recording.mp4", TranscriptPath: "transcript.md", ManifestPath: "manifest.json"}
+	frames := modern
+	frames.Options = policy.Options{DeleteSource: true, FrameIntervalSeconds: 30}
+	frames.Output = &Output{FinalDir: "/tmp/result", TimelinePath: "frames/timeline.json", TranscriptPath: "transcript.md", ManifestPath: "manifest.json"}
+	badFrames := frames
+	badFrames.Output = modern.Output
 	rejected := old
 	rejected.Error = "could not process recording"
 	for _, row := range []struct {
@@ -101,6 +106,8 @@ func TestLookupValidatesTerminalReceiptsWithoutRewritingHistory(t *testing.T) {
 		{name: "old done without output or options", done: &old, wantStatus: "done"},
 		{name: "old failed", failed: &rejected, wantStatus: "failed"},
 		{name: "valid done with output", done: &modern, wantStatus: "done"},
+		{name: "valid done with timeline", done: &frames, wantStatus: "done"},
+		{name: "frames done with video instead of timeline", done: &badFrames, wantError: "no consistent output"},
 		{name: "done and failed", done: &modern, failed: &rejected, wantError: "both done and failed"},
 		{name: "false success with error", done: &rejected, wantError: "contains an error"},
 		{name: "readable but incomplete done", done: &Job{ID: old.ID, Path: old.Path}, wantError: "no completion time"},

@@ -88,11 +88,13 @@ let skip = alert.addButton(withTitle: "Оставить без обработк�
 skip.keyEquivalent = "\u{1b}"
 if !isSobesTech {
     alert.addButton(withTitle: "Только расшифровка")
+    alert.addButton(withTitle: "Кадры и расшифровка")
 }
 
 let response = alert.runModal()
 let transcriptOnly = !isSobesTech && response == .alertThirdButtonReturn
-guard response == .alertFirstButtonReturn || transcriptOnly else {
+let framesAndTranscript = !isSobesTech && response == NSApplication.ModalResponse(rawValue: 1003)
+guard response == .alertFirstButtonReturn || transcriptOnly || framesAndTranscript else {
     if isSobesTech {
         do {
             try FileManager.default.removeItem(atPath: arguments.recording)
@@ -104,10 +106,27 @@ guard response == .alertFirstButtonReturn || transcriptOnly else {
     exit(0)
 }
 
+var frameInterval = 10
+if framesAndTranscript {
+    let intervalAlert = NSAlert()
+    intervalAlert.messageText = "Как часто проверять изображение?"
+    intervalAlert.informativeText = "Вместо видео сохранятся отдельные кадры и расшифровка. Неподвижное изображение не дублируется, а при сильной смене кадр может сохраниться раньше. Звук и движение воспроизвести нельзя. После проверки исходная запись будет перемещена в Корзину."
+    intervalAlert.addButton(withTitle: "Проверять раз в 10 секунд")
+    intervalAlert.addButton(withTitle: "Проверять раз в 30 секунд")
+    let cancel = intervalAlert.addButton(withTitle: "Отмена")
+    cancel.keyEquivalent = "\u{1b}"
+    let intervalResponse = intervalAlert.runModal()
+    if intervalResponse == .alertSecondButtonReturn {
+        frameInterval = 30
+    } else if intervalResponse != .alertFirstButtonReturn {
+        exit(0)
+    }
+}
+
 let task = Process()
 let errorPipe = Pipe()
 task.executableURL = URL(fileURLWithPath: arguments.processor)
-let options = transcriptOnly ? ["--transcript-only"] : [
+let options = framesAndTranscript ? ["--frames-and-transcript", "--frame-interval=\(frameInterval)"] : transcriptOnly ? ["--transcript-only"] : [
     "--delete-source=\(deleteSource.state == .on)",
     "--audio-mode=\(mergeAudio.state == .on ? "merge" : "preserve")",
 ]

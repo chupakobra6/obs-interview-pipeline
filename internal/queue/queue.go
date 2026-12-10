@@ -39,6 +39,7 @@ type SobesTechChoice struct {
 type Output struct {
 	FinalDir       string `json:"final_dir"`
 	VideoPath      string `json:"video_path,omitempty"`
+	TimelinePath   string `json:"timeline_path,omitempty"`
 	TranscriptPath string `json:"transcript_path"`
 	ManifestPath   string `json:"manifest_path"`
 }
@@ -82,7 +83,7 @@ func EnqueueSobesTech(cfg config.Config, path string, options policy.Options, ch
 	if err := options.Validate(); err != nil {
 		return Job{}, err
 	}
-	if options.TranscriptOnly || !options.DeleteSource {
+	if options.WithoutVideo() || !options.DeleteSource {
 		return Job{}, fmt.Errorf("invalid SobesTech processing options")
 	}
 	job := Job{ID: "sobestech-" + choice.ReceiptID, Path: path, Options: options, Source: &source, SobesTech: &choice, EnqueuedAt: time.Now()}
@@ -161,8 +162,11 @@ func Read(path string) (Job, error) {
 	if err := job.Options.Validate(); err != nil {
 		return Job{}, fmt.Errorf("job options: %w", err)
 	}
-	if (job.Options.TranscriptOnly || job.SobesTech != nil) && job.Source == nil {
+	if (job.Options.WithoutVideo() || job.SobesTech != nil) && job.Source == nil {
 		return Job{}, fmt.Errorf("job has no required source identity")
+	}
+	if job.SobesTech != nil && job.Options.WithoutVideo() {
+		return Job{}, fmt.Errorf("invalid SobesTech processing options")
 	}
 	return job, nil
 }
@@ -248,17 +252,19 @@ func validateTerminalReceipt(terminal Status) error {
 		// Before outputs and source identities were recorded, a successful
 		// receipt had only the scheduling decision and completion time.
 		legacyOptions := terminal.Options == (policy.Options{}) || terminal.Options.Validate() == nil
-		if terminal.Source == nil && terminal.SobesTech == nil && !terminal.Options.TranscriptOnly &&
+		if terminal.Source == nil && terminal.SobesTech == nil && !terminal.Options.WithoutVideo() &&
 			!terminal.EnqueuedAt.IsZero() && legacyOptions {
 			return nil
 		}
 		return fmt.Errorf("%w: completed job %q has no output", errInvalidJob, terminal.ID)
 	}
 	if terminal.Options.Validate() != nil ||
-		((terminal.Options.TranscriptOnly || terminal.SobesTech != nil) && terminal.Source == nil) ||
+		((terminal.Options.WithoutVideo() || terminal.SobesTech != nil) && terminal.Source == nil) ||
+		(terminal.Options.WithoutVideo() && terminal.SobesTech != nil) ||
 		strings.TrimSpace(terminal.Output.FinalDir) == "" || strings.TrimSpace(terminal.Output.TranscriptPath) == "" ||
 		strings.TrimSpace(terminal.Output.ManifestPath) == "" ||
-		(strings.TrimSpace(terminal.Output.VideoPath) == "") != terminal.Options.TranscriptOnly {
+		(strings.TrimSpace(terminal.Output.VideoPath) == "") != terminal.Options.WithoutVideo() ||
+		(strings.TrimSpace(terminal.Output.TimelinePath) != "") != (terminal.Options.FrameIntervalSeconds != 0) {
 		return fmt.Errorf("%w: completed job %q has no consistent output", errInvalidJob, terminal.ID)
 	}
 	return nil

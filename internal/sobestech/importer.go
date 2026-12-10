@@ -540,7 +540,7 @@ func (i Importer) validExistingFinal(ctx context.Context, sourcePath, stagingPat
 			return false, fmt.Errorf("invalid existing pipeline AAC bitrate %d", bitrate)
 		}
 		if currentProof {
-			if saved.Options.TranscriptOnly || !sourceProbe.MatchesStored(saved.SourceProbe, false) {
+			if saved.Options.WithoutVideo() || !sourceProbe.MatchesStored(saved.SourceProbe, false) {
 				return false, fmt.Errorf("existing pipeline source probe or processing mode differs from its manifest")
 			}
 			var retained media.EdgeRange

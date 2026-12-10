@@ -181,11 +181,64 @@ type edgeAudioTrack struct {
 }
 
 func measureAudioEdges(ctx context.Context, ffmpeg, input string, audios []Stream, duration time.Duration) (edgeEvents, bool) {
+	tracks, ok := measureAudioTracks(ctx, ffmpeg, input, audios)
+	common := edgeEvents{prefix: duration}
+	for _, track := range tracks {
+		if !track.seen || track.end > duration+edgeAudioPadding {
+			return edgeEvents{}, false
+		}
+		// With a late track start, leave the head alone; with an early EOF,
+		// leave the tail alone. The opposite cut must keep part of every track.
+		common.prefix = min(common.prefix, track.end)
+		common.suffix = max(common.suffix, track.start)
+		if track.start != 0 {
+			common.prefix = 0
+		}
+		if track.end < duration-edgeClockTolerance {
+			common.suffix = duration
+		}
+		if track.events.changed {
+			common.prefix = min(common.prefix, track.events.prefix)
+			common.suffix = max(common.suffix, track.events.suffix)
+			common.changed = true
+		}
+	}
+	return common, ok
+}
+
+// VerifyDigitalSilence checks every source channel before mixing or
+// resampling. A quiet or cancelled signal is not digital silence.
+func VerifyDigitalSilence(ctx context.Context, ffmpeg, input string, source Probe, proof AudioVerification) error {
+	audios := source.Audios()
+	if err := proof.ValidateSilentTranscriptionMix(len(audios)); err != nil {
+		return err
+	}
+	// A single demuxer reading several tracks can end early on OBS files.
+	// Decode each track independently and require the end time to agree
+	// with its separately verified PCM length (allowing resampling rounding).
+	for i, stream := range audios {
+		tracks, ok := measureAudioTracks(ctx, ffmpeg, input, []Stream{stream})
+		if !ok || !tracks[0].seen || absAudioFrames(audioFrameAt(tracks[0].end)-proof.SourceSamples[i]) > 2 {
+			return fmt.Errorf("could not confirm complete native-channel decode of audio track %d; source kept", stream.Index)
+		}
+		if tracks[0].events.changed {
+			return fmt.Errorf("audio track %d had nonzero samples; source kept", stream.Index)
+		}
+	}
+	return ctx.Err()
+}
+
+func measureAudioTracks(ctx context.Context, ffmpeg, input string, audios []Stream) ([]edgeAudioTrack, bool) {
 	// No mixing or resampling. Every native channel must decode to zero bytes;
 	// unusual encodings of silence (e.g. negative floating-point zero) stay.
 	tracks := make([]edgeAudioTrack, len(audios))
+	outputs := make([]string, 0, len(audios)*2+2)
+	for _, audio := range audios {
+		outputs = append(outputs, "-map", fmt.Sprintf("0:%d", audio.Index))
+	}
+	outputs = append(outputs, "-c:a", "pcm_f64le")
 	zeroHashes := map[int]string{}
-	ok := readEdgeFrames(ctx, ffmpeg, input, []string{"-map", "0:a", "-c:a", "pcm_f64le"}, len(tracks), func(frame edgeFrame) bool {
+	ok := readEdgeFrames(ctx, ffmpeg, input, outputs, len(tracks), func(frame edgeFrame) bool {
 		track, channels := &tracks[frame.stream], audios[frame.stream].Channels
 		if channels <= 0 || channels > 64 || frame.timeBase.n != 1 || frame.size%(8*channels) != 0 ||
 			int64(frame.size/(8*channels)) != frame.ticks || (track.seen && !edgeAdjacent(frame, track.end)) {
@@ -215,28 +268,7 @@ func measureAudioEdges(ctx context.Context, ffmpeg, input string, audios []Strea
 		}
 		return true
 	})
-	common := edgeEvents{prefix: duration}
-	for _, track := range tracks {
-		if !track.seen || track.end > duration+edgeAudioPadding {
-			return edgeEvents{}, false
-		}
-		// With a late track start, leave the head alone; with an early EOF,
-		// leave the tail alone. The opposite cut must keep part of every track.
-		common.prefix = min(common.prefix, track.end)
-		common.suffix = max(common.suffix, track.start)
-		if track.start != 0 {
-			common.prefix = 0
-		}
-		if track.end < duration-edgeClockTolerance {
-			common.suffix = duration
-		}
-		if track.events.changed {
-			common.prefix = min(common.prefix, track.events.prefix)
-			common.suffix = max(common.suffix, track.events.suffix)
-			common.changed = true
-		}
-	}
-	return common, ok
+	return tracks, ok
 }
 
 type edgeVideo struct {
