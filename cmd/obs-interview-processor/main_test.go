@@ -625,18 +625,17 @@ func TestNotificationArgsOpenExactFolder(t *testing.T) {
 	}
 }
 
-func TestPromptArgsPassExactRecordingAndDefaults(t *testing.T) {
-	got := promptArgs("/tmp/processor", "/tmp/config.json", "/Users/igor/Movies/Собес 1.mp4", true, "")
+func TestPromptArgsPassExactRecordingAndReceipt(t *testing.T) {
+	got := promptArgs("/tmp/processor", "/tmp/config.json", "/Users/igor/Movies/Собес 1.mp4", "")
 	want := []string{
 		"--processor", "/tmp/processor",
 		"--config", "/tmp/config.json",
 		"--recording", "/Users/igor/Movies/Собес 1.mp4",
-		"--delete-source-default", "true",
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("promptArgs() = %#v, want %#v", got, want)
 	}
-	got = promptArgs("/tmp/processor", "/tmp/config.json", "/Users/igor/Movies/Собес 1.mp4", true, "receipt")
+	got = promptArgs("/tmp/processor", "/tmp/config.json", "/Users/igor/Movies/Собес 1.mp4", "receipt")
 	if !reflect.DeepEqual(got, append(want, "--sobestech-receipt", "receipt")) {
 		t.Fatalf("SobesTech prompt arguments = %#v", got)
 	}

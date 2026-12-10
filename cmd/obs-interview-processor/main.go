@@ -615,19 +615,18 @@ func launchPrompt(cfg config.Config, cfgPath, recording, receiptID string) error
 		return fmt.Errorf("recording must be a non-empty regular file")
 	}
 	installedProcessor := installedWorkerPath(cfg)
-	args := append([]string{"-n", applicationPath(cfg.PromptCommand), "--args"}, promptArgs(installedProcessor, cfgPath, absRecording, cfg.DeleteSourceOnSuccess, receiptID)...)
+	args := append([]string{"-n", applicationPath(cfg.PromptCommand), "--args"}, promptArgs(installedProcessor, cfgPath, absRecording, receiptID)...)
 	if output, err := exec.Command("/usr/bin/open", args...).CombinedOutput(); err != nil {
 		return fmt.Errorf("launch prompt app: %w: %s", err, oneLineDetail(string(output)))
 	}
 	return nil
 }
 
-func promptArgs(processorPath, cfgPath, recordingPath string, deleteSourceDefault bool, receiptID string) []string {
+func promptArgs(processorPath, cfgPath, recordingPath, receiptID string) []string {
 	args := []string{
 		"--processor", processorPath,
 		"--config", cfgPath,
 		"--recording", recordingPath,
-		"--delete-source-default", strconv.FormatBool(deleteSourceDefault),
 	}
 	if receiptID != "" {
 		args = append(args, "--sobestech-receipt", receiptID)
