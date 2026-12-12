@@ -60,12 +60,12 @@ application.activate(ignoringOtherApps: true)
 let isSobesTech = arguments.sobesTechReceipt != nil
 let deleteSource = NSButton(checkboxWithTitle: "Удалить оригинал в СобесТех после проверки результата", target: nil, action: nil)
 deleteSource.state = .on
-let mergeAudio = NSButton(checkboxWithTitle: isSobesTech ? "Свести аудиодорожки в одну" : "Свести аудиодорожки в сжатом видео", target: nil, action: nil)
+let mergeAudio = NSButton(checkboxWithTitle: isSobesTech ? "Свести аудиодорожки в одну" : "Свести звук в одну дорожку при сжатии", target: nil, action: nil)
 mergeAudio.state = .off
 
 let alert = NSAlert()
 alert.alertStyle = .informational
-alert.messageText = isSobesTech ? "Обработать запись?" : "Что сделать с видео?"
+alert.messageText = isSobesTech ? "Обработать запись?" : "Что сохранить вместе с расшифровкой?"
 alert.informativeText = URL(fileURLWithPath: arguments.recording).lastPathComponent
 if isSobesTech {
     let choices = NSStackView(views: [deleteSource, mergeAudio])
@@ -75,13 +75,21 @@ if isSobesTech {
     choices.frame = NSRect(x: 0, y: 0, width: 430, height: 48)
     alert.accessoryView = choices
 } else {
-    alert.informativeText += "\nПри удалении останутся расшифровка и снимки, без звука и движения. Экран проверяется каждые 10 секунд. При сильном изменении, например смене окна, снимок может сохраниться раньше. После проверки результата исходник переместится в Корзину."
+    alert.icon = NSImage(systemSymbolName: "video.fill", accessibilityDescription: "Запись OBS")
+    alert.informativeText += """
+
+
+    Сжатое видео – оригинал останется на месте.
+
+    Снимки – без звука. Проверяем экран каждые 10 секунд, при резкой смене – чаще. После проверки результата оригинал попадёт в Корзину.
+    """
     mergeAudio.sizeToFit()
     alert.accessoryView = mergeAudio
 }
 alert.addButton(withTitle: isSobesTech ? "Сжать и расшифровать" : "Сохранить сжатое видео")
 if !isSobesTech {
-    alert.addButton(withTitle: "Удалить видео")
+    let frames = alert.addButton(withTitle: "Снимки вместо видео")
+    frames.hasDestructiveAction = true
 }
 let skip = alert.addButton(withTitle: "Оставить без обработки")
 skip.keyEquivalent = "\u{1b}"
@@ -116,9 +124,10 @@ task.standardError = errorPipe
 
 do {
     try task.run()
+    // Drain while the worker runs: a full stderr pipe would block its exit.
+    let payload = errorPipe.fileHandleForReading.readDataToEndOfFile()
     task.waitUntilExit()
     guard task.terminationStatus == 0 else {
-        let payload = errorPipe.fileHandleForReading.readDataToEndOfFile()
         let detail = String(data: payload, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
         showError(detail?.isEmpty == false ? detail! : "Обработчик завершился с кодом \(task.terminationStatus).")
         exit(1)
